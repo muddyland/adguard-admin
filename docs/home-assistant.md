@@ -93,9 +93,9 @@ in the app's own model — open an issue rather than relying on the switch.
 
 Filter-list **subscriptions are different**, because the app does own those.
 `adguard.add_url` writes a [filter list](filtering.md) into the admin database and
-reconciliation pushes it out on its next cycle (within `SYNC_INTERVAL_SECONDS`,
-60 s by default). Writing straight onto the servers would be worse than useless:
-a server with [prune](concepts.md#prune) on would delete it again on the next pass.
+the app pushes it to the servers about a second later, as with any other save.
+Writing straight onto the servers would be worse than useless: a server set to
+[mirror](concepts.md#prune) would delete it again on the next pass.
 
 Two consequences worth knowing:
 
@@ -226,8 +226,8 @@ likely one server was unreachable when the write went out, and the AND across th
 fleet now reads it as off. The app logs which servers a write failed on.
 
 **`adguard.add_url` seems to do nothing.** Either no server in scope has *Manage
-filtering* on (the app logs a warning saying exactly that), or reconciliation has
-not run yet — give it `SYNC_INTERVAL_SECONDS`. The list appears on the Filtering
-page immediately either way.
+filtering* on (the app logs a warning saying exactly that), or the server was
+offline, in which case the next drift check (`SYNC_INTERVAL_SECONDS`) applies it.
+The list appears on the Filtering page immediately either way.
 
 **No update entity.** That is intended; see above.

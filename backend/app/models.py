@@ -159,6 +159,11 @@ class Server(SQLModel, table=True):
     manage_filtering: bool = False
     # Pinned PEM certificate for verifying TLS to this server (self-signed boxes).
     tls_cert: Optional[str] = None
+    # What this app itself put on the server (see app.sync.ManagedState): the
+    # rewrites, filter lists and blocked services it is responsible for. A
+    # record deleted here is removed from the server because it is in this
+    # set, even with prune off; anything the app never added is left alone.
+    managed_state: Optional[dict] = Field(default=None, sa_type=JSON)
 
     # --- Agent-managed hosts ----------------------------------------------- #
     # Set when this AdGuard instance runs on a host with an agent. The agent

@@ -19,9 +19,10 @@ Where this deliberately differs from a real AdGuard Home:
   unscheduled "install" button that restarts every resolver at once is not
   something to offer.
 * **Filter-list writes go into this app's database**, not straight onto the
-  servers, because filter lists are part of the source of truth. Reconciliation
-  pushes them out on its next cycle — a server with prune on would otherwise
-  delete anything written behind reconciliation's back. Same for DNS rewrites.
+  servers, because filter lists are part of the source of truth. Saving queues
+  a push (app.change_tracking), so they reach the servers a second later; a
+  server with prune on would otherwise delete anything written behind the
+  app's back. Same for DNS rewrites.
 * **The remaining toggles are not modelled**, so protection, filtering,
   safebrowsing, parental, safesearch and the query log are applied directly and
   are *not* re-applied to a server that was offline at the time.

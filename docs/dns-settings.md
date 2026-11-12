@@ -47,5 +47,7 @@ Each forward zone has:
 
 When a managed-upstreams server is [reconciled](concepts.md#reconciliation), the engine
 computes the effective upstream + forward-zone config for that server (combining global,
-zone, and server-scoped entries) and writes it via the AdGuard API. Changes land on the
-next cycle, or immediately with **Sync now**.
+zone, and server-scoped entries) and writes it via the AdGuard API. Changes are pushed
+about a second after you save. If AdGuard rejects the settings (an invalid upstream,
+for example), the server shows **Drift** with AdGuard's reason, and its records and
+filtering are still applied.

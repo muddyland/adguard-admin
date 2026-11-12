@@ -50,20 +50,32 @@ reverse proxy.
 | `LOGIN_WINDOW_SECONDS` | `300` | Sliding window for counting failures. |
 | `LOGIN_LOCKOUT_SECONDS` | `300` | How long a tripped key stays locked. |
 
-## Reconciliation
+## Syncing
 
-| Variable | Default | Notes |
-|---|---|---|
-| `SYNC_INTERVAL_SECONDS` | `60` | How often the engine reconciles every server. |
-| `SYNC_MAX_CONCURRENCY` | `8` | Servers reconciled in parallel. Raise it if a cycle can't finish within `SYNC_INTERVAL_SECONDS` — each unreachable server costs a full timeout. |
-| `ADGUARD_TIMEOUT_SECONDS` | `10` | Per-request timeout when talking to an AdGuard instance. |
-| `DEFAULT_PRUNE` | `false` | Default value of [prune](concepts.md#prune) for new servers. Per-server overridable. |
+How changes reach servers is described in [reconciliation](concepts.md#reconciliation).
+In short, saving pushes to the affected servers straight away, and a periodic drift
+check repairs everything else.
 
-Reconciliation is serialised **per server**, not globally: a manual sync never
-waits for the rest of the fleet. If a server is already being reconciled, the
-second request reports that and returns immediately rather than queueing. If a
-periodic cycle overruns `SYNC_INTERVAL_SECONDS`, the next tick is skipped (and
-logged) instead of piling up.
+| Variable | Default | Allowed | Notes |
+|---|---|---|---|
+| `SYNC_PUSH_DELAY_SECONDS` | `1` | 0–60 | How long a push waits after a save, so a burst of edits goes out as one push per server. |
+| `SYNC_INTERVAL_SECONDS` | `60` | 10–86400 | The drift check: every server is re-read and repaired this often. It catches edits made directly on a server and servers that were offline during a push. Hosts and balancers are reconciled, and metrics sampled, on the same beat. |
+| `SYNC_MAX_CONCURRENCY` | `8` | 1–64 | Servers talked to at once, by pushes and drift checks alike. Each unreachable server costs a full timeout. |
+| `ADGUARD_TIMEOUT_SECONDS` | `10` | 1–120 | Per-request timeout when talking to an AdGuard instance. Must be shorter than `SYNC_INTERVAL_SECONDS`. |
+| `DEFAULT_PRUNE` | `false` | | Default [removal setting](concepts.md#prune) for new servers: `false` removes only what the app added; `true` mirrors exactly. Each server can override it. |
+
+Startup refuses values outside these ranges, as it does for a placeholder secret.
+
+Passes are serialised **per server**, not globally, so a manual sync never waits
+for the rest of the fleet. A push for a server that is already mid-pass runs
+straight after that pass rather than being dropped. If a drift check overruns
+`SYNC_INTERVAL_SECONDS`, the next tick is skipped (and logged) instead of piling up.
+
+The background jobs belong to **one process per database**. A second process on
+the same database (`uvicorn --workers 2`, or two containers sharing a volume)
+finds the lock file next to the SQLite database taken, logs an error, and serves
+the UI and API only. Its changes then reach servers on the first process's next
+drift check rather than straight away.
 
 Database connections are never held while talking to an AdGuard instance, so a
 fleet of slow or unreachable servers cannot starve the API of connections.

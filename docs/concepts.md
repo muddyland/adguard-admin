@@ -10,8 +10,10 @@ manages. You declare *desired state* in the UI; the app makes each server match 
 This is the opposite of editing servers by hand. You never wonder "which box has which
 record?" — you define it once and the fleet converges.
 
-Crucially, the app only owns what it created. Records and settings already present on a
-server that the app didn't add are left alone — unless you turn on [prune](#prune).
+Crucially, the app only owns what it created. It remembers what it added to each server,
+so editing or deleting something here takes back exactly that. Records and settings
+already present on a server that the app didn't add are left alone, unless you turn on
+[mirror (prune)](#prune).
 
 ## Zones
 
@@ -49,31 +51,54 @@ desired(server) = { enabled global records } ∪ { enabled records in server's z
 
 ## Reconciliation
 
-A background loop (default every `SYNC_INTERVAL_SECONDS = 60`) does this for each
-enabled server:
+A pass over one server does this:
 
 1. Read the server's current DNS rewrites via the AdGuard API (`/control/rewrite/list`).
 2. Compute the desired set for that server (global ∪ zone records).
-3. **Add** anything missing.
-4. **Remove** anything that shouldn't be there — *only if [prune](#prune) is on*.
-5. If the server also has *Manage upstreams* enabled, apply [DNS settings](dns-settings.md) too.
+3. **Add** anything missing. When a record's answer changed, the new answer is added
+   before the old one is removed, so the name never stops resolving.
+4. **Remove** what the app itself added and you have since edited or deleted. With
+   [mirror (prune)](#prune) on, also remove anything else that isn't in the desired set.
+5. If the server also manages [DNS settings](dns-settings.md) or [filtering](filtering.md),
+   apply those too.
 
-Offline servers don't block anything — they're simply retried on the next cycle until
-they converge. You can also force an immediate pass with **Sync now** (whole fleet) or
-per-server from the Servers page.
+Each change is applied on its own. If the server refuses one (AdGuard rejects an
+invalid upstream, say), the rest still go through; the server stays **online**, shows
+**Drift**, and its row shows AdGuard's reason. Only an unreachable server is **offline**.
 
-> A short cooldown is applied after repeated failures so a dead box doesn't get hammered.
+Two background jobs run passes, and the UI never waits for either:
+
+- **Push on change.** Saving anything (a record, a DNS setting, a filter list, a server)
+  pushes it to the servers it affects about a second later
+  (`SYNC_PUSH_DELAY_SECONDS`). Several quick edits go out together. A bottom-right
+  notice shows the push and whether every server took it.
+- **Drift check.** Every `SYNC_INTERVAL_SECONDS` (60 s by default) every server is
+  re-read and repaired. This catches edits made directly on an AdGuard box, and
+  servers that were offline when a change was pushed. Pushes skip servers that the
+  last pass found offline, so a dead box never slows them down.
+
+**Sync now** (Dashboard, or per server on the Servers page) starts a pass at once, in
+the background.
+
+> After an authentication failure or rate limit a server is left alone for a few minutes
+> so AdGuard's brute-force lockout isn't made worse. **Sync now** overrides that.
 
 ## Prune
 
-**Prune controls deletion.** It's **off by default** and configurable per server.
+Each server has a setting for **what happens when you remove something here**. In the
+server form it is under *Sync*; the setting is called `prune` in the API.
 
-- **Prune off** (default): the engine only *adds* missing records. Anything else on the
-  server — including records you created by hand directly in AdGuard — is never touched.
-  Safe, non-destructive.
-- **Prune on**: the engine also *removes* rewrites that aren't in the desired set, making
-  the server an exact mirror of the admin DB. Turn this on when you want the app to be
-  the *only* thing managing a server's rewrites.
+- **Remove only what AdGuard Admin added** (default): a record, filter list or blocked
+  service you delete or edit here is taken off the server, because the app remembers
+  adding it. Anything created by hand on the server is never touched.
+- **Mirror exactly** (prune on): also removes rewrites, filter lists and blocked services
+  that were added by hand on the server, making it an exact copy of the admin DB.
 
-Because prune is opt-in, adopting AdGuard Admin for an existing server is safe: it won't
-delete a thing until you ask it to.
+Because mirroring is opt-in, adopting AdGuard Admin for an existing server is safe: it
+won't delete anything it didn't add until you ask it to.
+
+Rewrites on a server that the app neither wants nor added are listed as **unmanaged**
+on the Servers page. From there you can review them and remove them once, without
+turning mirroring on. That covers rewrites left behind from before the app tracked what
+it added: back then, editing or deleting a record with prune off left the old rewrite
+on the server.

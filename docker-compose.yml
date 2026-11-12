@@ -9,6 +9,9 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       # No default: startup rejects "admin", so this must be set explicitly.
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      # Saves are pushed after SYNC_PUSH_DELAY_SECONDS; every server is
+      # re-checked for drift every SYNC_INTERVAL_SECONDS.
+      SYNC_PUSH_DELAY_SECONDS: ${SYNC_PUSH_DELAY_SECONDS:-1}
       SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-60}
       SYNC_MAX_CONCURRENCY: ${SYNC_MAX_CONCURRENCY:-8}
       # UI and API share one origin now; default to the published port below.

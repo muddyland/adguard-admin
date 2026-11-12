@@ -1,6 +1,7 @@
 <script setup>
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
 import api from '../api'
+import { syncActivity, serverActivity, onSyncSettled, refreshSyncStatus } from '../syncActivity'
 import { useAuth } from '../stores/auth'
 import Modal from '../components/Modal.vue'
 import ActionMenu from '../components/ActionMenu.vue'
@@ -52,6 +53,10 @@ const creds = ref(null)
 const credsReveal = ref(false)
 const credsCopied = ref('')
 const credsError = ref('')
+// Unmanaged rewrites modal
+const unmanagedTarget = ref(null)
+const cleaning = ref(false)
+const syncSettings = computed(() => syncActivity.status?.settings || {})
 // Embedded AdGuard UI modal
 const uiTarget = ref(null)
 const uiSrc = ref('')
@@ -111,7 +116,8 @@ function lbSummary(s) {
 
 function openCreate() {
   editing.value = null
-  form.value = { name: '', url: '', username: '', password: '', zone_id: null, enabled: true, prune: false,
+  form.value = { name: '', url: '', username: '', password: '', zone_id: null, enabled: true,
+                 prune: !!syncSettings.value.default_prune,
                  manage_upstreams: false, manage_filtering: false,
                  auto_update: false, install_method: null,
                  import_records: false, import_scope: 'global',
@@ -277,10 +283,33 @@ async function test(s) {
   testResult.value = { ...testResult.value, [s.id]: data }
 }
 
+// Queues a sync and returns at once; the toast and the Sync column follow it,
+// and the table reloads when it settles.
 async function sync(s) {
   syncingId.value = s.id
-  try { await api.post(`/sync/run/${s.id}`); await load() }
+  try { await api.post(`/sync/run/${s.id}`) }
+  catch (e) { msg.value = `Sync failed to start: ${e.response?.data?.detail || 'unknown error'}` }
   finally { syncingId.value = null }
+}
+
+const busy = (s) => syncingId.value === s.id || !!serverActivity(s.id)
+
+function openUnmanaged(s) {
+  unmanagedTarget.value = s
+}
+
+async function removeUnmanaged() {
+  const s = unmanagedTarget.value
+  const n = s.unmanaged_rewrites.length
+  if (!confirm(`Remove ${n} rewrite${n === 1 ? '' : 's'} from ${s.name}? They were not created by AdGuard Admin, so this cannot be undone from here.`)) return
+  cleaning.value = true
+  try {
+    await api.post(`/sync/run/${s.id}/remove-unmanaged`)
+    msg.value = `Removing ${n} unmanaged rewrite${n === 1 ? '' : 's'} from ${s.name}…`
+    unmanagedTarget.value = null
+  } catch (e) {
+    msg.value = `Could not start the cleanup: ${e.response?.data?.detail || 'unknown error'}`
+  } finally { cleaning.value = false }
 }
 
 async function update(s) {
@@ -313,7 +342,13 @@ async function reinstall(s) {
 
 function fmt(d) { return d ? new Date(d).toLocaleString() : '—' }
 
-onMounted(load)
+let unsubscribe = null
+onMounted(() => {
+  load()
+  refreshSyncStatus()
+  unsubscribe = onSyncSettled(load)
+})
+onBeforeUnmount(() => unsubscribe && unsubscribe())
 </script>
 
 <template>
@@ -331,7 +366,7 @@ onMounted(load)
           <th style="cursor:pointer" @click="sortBy('zone')">Zone{{ sortArrow('zone') }}</th>
           <th>Host</th>
           <th style="cursor:pointer" @click="sortBy('version')">Version{{ sortArrow('version') }}</th>
-          <th>Sync</th><th>Balancer</th><th>Prune</th><th>Last synced</th><th></th>
+          <th>Sync</th><th>Balancer</th><th>Manages</th><th>Last synced</th><th></th>
         </tr></thead>
         <tbody>
           <tr v-for="s in sortedServers" :key="s.id">
@@ -369,8 +404,15 @@ onMounted(load)
                       : 'Kept up to date by AdGuard Admin'">auto-update</span>
             </td>
             <td>
-              <span v-if="s.in_sync" class="badge synced">In sync</span>
-              <span v-else class="badge drift">Drift</span>
+              <span v-if="serverActivity(s.id) === 'running'" class="badge syncing"><span class="spinner dark"></span>Syncing</span>
+              <span v-else-if="serverActivity(s.id) === 'queued'" class="badge syncing">Queued</span>
+              <span v-else-if="!s.enabled" class="badge offline" title="Sync is off for this server">Off</span>
+              <span v-else-if="s.in_sync" class="badge synced">In sync</span>
+              <span v-else class="badge drift" :title="s.last_error || 'Differs from what is defined here; the next sync repairs it'">Drift</span>
+              <div v-if="s.unmanaged_rewrites?.length" class="hint">
+                <a href="#" @click.prevent="openUnmanaged(s)"
+                   title="Rewrites on the server that AdGuard Admin did not create">{{ s.unmanaged_rewrites.length }} unmanaged</a>
+              </div>
             </td>
             <td>
               <template v-if="lbSummary(s)">
@@ -383,9 +425,12 @@ onMounted(load)
               <span v-else class="muted">—</span>
             </td>
             <td>
-              {{ s.prune ? 'Prune' : '—' }}
-              <span v-if="s.manage_upstreams" class="badge global" style="margin-left:4px">upstreams</span>
-              <span v-if="s.manage_filtering" class="badge global" style="margin-left:4px">filtering</span>
+              <span class="badges">
+                <span class="badge global">records</span>
+                <span v-if="s.manage_upstreams" class="badge global">DNS settings</span>
+                <span v-if="s.manage_filtering" class="badge global">filtering</span>
+                <span v-if="s.prune" class="badge drift" title="Mirror: also removes entries added by hand on the server">mirror</span>
+              </span>
             </td>
             <td class="muted">{{ fmt(s.last_synced) }}</td>
             <td class="row-actions">
@@ -395,8 +440,11 @@ onMounted(load)
                 <button class="menu-item" @click="openTab(s)">Open UI in new tab ↗</button>
                 <button class="menu-item" @click="test(s)">Test connection</button>
                 <template v-if="auth.isEditor">
-                  <button class="menu-item" :disabled="syncingId === s.id" @click="sync(s)">
-                    {{ syncingId === s.id ? 'Syncing…' : 'Sync now' }}
+                  <button class="menu-item" :disabled="busy(s) || !s.enabled" @click="sync(s)">
+                    {{ busy(s) ? 'Syncing…' : 'Sync now' }}
+                  </button>
+                  <button v-if="s.unmanaged_rewrites?.length" class="menu-item" @click="openUnmanaged(s)">
+                    Review {{ s.unmanaged_rewrites.length }} unmanaged rewrite{{ s.unmanaged_rewrites.length === 1 ? '' : 's' }}
                   </button>
                   <button class="menu-item" :disabled="!s.update_available || updatingId === s.id" @click="update(s)">
                     {{ updatingId === s.id ? 'Updating…' : (s.update_available ? `Update to ${s.latest_version}` : 'No update available') }}
@@ -428,7 +476,7 @@ onMounted(load)
     </div>
     <div v-if="form.agent_id" class="alert alert-success" style="margin-bottom:14px">
       Managed by the agent on <strong>{{ hostName(editing) }}</strong>. The URL and credentials are owned by
-      AdGuard Admin and reach the box over mutual TLS; what you change below is pushed to the host on the next sync.
+      AdGuard Admin and reach the box over mutual TLS; what you change below is pushed to the host as soon as you save.
     </div>
     <div class="form-row">
       <label>URL</label>
@@ -467,26 +515,46 @@ onMounted(load)
         <option v-for="z in zones" :key="z.id" :value="z.id">{{ z.name }}</option>
       </select>
     </div>
+    <fieldset class="form-section">
+      <legend>Sync</legend>
+      <div class="form-row checkbox-row" style="margin-bottom:4px">
+        <input type="checkbox" id="enabled" v-model="form.enabled" />
+        <label for="enabled" style="margin:0">Keep this server in sync</label>
+      </div>
+      <div class="hint" style="margin-bottom:12px">Off: AdGuard Admin leaves the server alone entirely.</div>
+      <template v-if="form.enabled">
+        <label>What AdGuard Admin manages here</label>
+        <div class="form-row checkbox-row" style="margin:6px 0 4px">
+          <input type="checkbox" id="manage-records" checked disabled />
+          <label for="manage-records" style="margin:0">DNS records (rewrites): always</label>
+        </div>
+        <div class="form-row checkbox-row" style="margin-bottom:4px">
+          <input type="checkbox" id="manage-up" v-model="form.manage_upstreams" />
+          <label for="manage-up" style="margin:0">DNS settings (upstreams &amp; forward zones)</label>
+        </div>
+        <div class="form-row checkbox-row" style="margin-bottom:12px">
+          <input type="checkbox" id="manage-filtering" v-model="form.manage_filtering" />
+          <label for="manage-filtering" style="margin:0">Filtering (blocklists, allowlists &amp; blocked services)</label>
+        </div>
+        <label>When something is removed in AdGuard Admin</label>
+        <label class="radio-row" style="margin-top:6px">
+          <input type="radio" name="prune" :value="false" v-model="form.prune" />
+          <span>Remove only what AdGuard Admin added <span class="muted">(recommended)</span>
+            <span class="hint" style="display:block">Entries created by hand on the server are left alone.</span></span>
+        </label>
+        <label class="radio-row">
+          <input type="radio" name="prune" :value="true" v-model="form.prune" />
+          <span>Mirror exactly
+            <span class="hint" style="display:block">Also removes rewrites, lists and blocked services added by hand on the server.</span></span>
+        </label>
+      </template>
+      <div class="hint" style="margin-bottom:10px">
+        Saving anything here pushes it to the server within
+        {{ syncSettings.push_delay_seconds ?? 1 }}s. Every {{ syncSettings.interval_seconds ?? 60 }}s a drift
+        check also repairs edits made directly on the server.
+      </div>
+    </fieldset>
     <div class="form-row checkbox-row">
-      <input type="checkbox" id="enabled" v-model="form.enabled" />
-      <label for="enabled" style="margin:0">Enabled (included in reconciliation)</label>
-    </div>
-    <div class="form-row checkbox-row">
-      <input type="checkbox" id="prune" v-model="form.prune" />
-      <label for="prune" style="margin:0">Prune un-managed rewrites on this server</label>
-    </div>
-    <div class="hint">Prune removes DNS rewrites on the server that aren't defined here. Leave off to coexist with manually-added entries.</div>
-    <div class="form-row checkbox-row" style="margin-top:10px">
-      <input type="checkbox" id="manage-up" v-model="form.manage_upstreams" />
-      <label for="manage-up" style="margin:0">Manage upstream DNS config (upstreams &amp; forward zones)</label>
-    </div>
-    <div class="hint">When on, sync also applies the DNS Settings defined for this server's scope.</div>
-    <div class="form-row checkbox-row" style="margin-top:10px">
-      <input type="checkbox" id="manage-filtering" v-model="form.manage_filtering" />
-      <label for="manage-filtering" style="margin:0">Manage filtering (blocklists, allowlists &amp; blocked services)</label>
-    </div>
-    <div class="hint">When on, sync also applies the Filtering defined for this server's scope.</div>
-    <div class="form-row checkbox-row" style="margin-top:10px">
       <input type="checkbox" id="auto-update" v-model="form.auto_update" />
       <label for="auto-update" style="margin:0">Keep AdGuard Home up to date automatically</label>
     </div>
@@ -562,6 +630,21 @@ onMounted(load)
       <button class="btn" @click="importTarget = null">Cancel</button>
       <button class="btn btn-primary" :disabled="importing" @click="runImport">
         <span v-if="importing" class="spinner"></span><span>Import</span>
+      </button>
+    </template>
+  </Modal>
+
+  <Modal v-if="unmanagedTarget" :title="`Unmanaged rewrites on ${unmanagedTarget.name}`" @close="unmanagedTarget = null">
+    <p class="muted" style="margin-top:0">
+      These rewrites are on the server but are not defined in AdGuard Admin, and AdGuard Admin did not create
+      them: they were made by hand on the server, or were left over from before AdGuard Admin tracked what it added.
+      They are kept because this server is not set to mirror. To keep one, add it as a record, or import the server's records.
+    </p>
+    <pre class="log-box">{{ unmanagedTarget.unmanaged_rewrites.join('\n') }}</pre>
+    <template #footer>
+      <button class="btn" @click="unmanagedTarget = null">Close</button>
+      <button v-if="auth.isEditor" class="btn btn-danger" :disabled="cleaning" @click="removeUnmanaged">
+        <span v-if="cleaning" class="spinner"></span><span>Remove from server</span>
       </button>
     </template>
   </Modal>

@@ -88,7 +88,7 @@ def create_server(payload: ServerCreate, _: RequireEditor, session: SessionDep):
         password_enc=encrypt_secret(payload.password),
         zone_id=payload.zone_id,
         enabled=payload.enabled,
-        prune=payload.prune,
+        prune=settings.default_prune if payload.prune is None else payload.prune,
         manage_upstreams=payload.manage_upstreams,
         manage_filtering=payload.manage_filtering,
         auto_update=(
@@ -131,6 +131,10 @@ def update_server(server_id: int, payload: ServerUpdate, _: RequireEditor, sessi
     if "url" in data and data["url"]:
         data["url"] = data["url"].rstrip("/")
         server.cooldown_until = None
+        if data["url"] != server.url:
+            # A different box: what we put on the old one says nothing about
+            # this one, and must not be used to delete its rewrites.
+            server.managed_state = None
     for key, value in data.items():
         setattr(server, key, value)
     session.add(server)

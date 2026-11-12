@@ -283,6 +283,23 @@ input:focus, select:focus, textarea:focus {
   border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; display: inline-block;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+.spinner.dark { width: 14px; height: 14px; border-color: var(--border); border-top-color: var(--text-muted); }
+
+/* ---------------- Background sync toast ---------------- */
+.sync-toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 900;
+  display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 40px));
+  padding: 10px 14px; border-radius: var(--radius); font-size: 13px;
+  background: var(--card); color: var(--text); border: 1px solid var(--border); box-shadow: 0 4px 16px rgba(0,0,0,.12);
+}
+.sync-toast.ok { border-color: var(--green); color: var(--green-dark); }
+.sync-toast.failed { border-color: var(--red); background: var(--red-light); color: var(--red); }
+.sync-toast-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.badge.syncing { background: #e8f0fb; color: var(--blue); }
+fieldset.form-section { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px 4px; margin: 0 0 16px; }
+fieldset.form-section legend { font-weight: 600; font-size: 13px; padding: 0 6px; }
+.radio-row { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; font-weight: 400; cursor: pointer; }
+.radio-row input { width: auto; flex: 0 0 auto; margin: 3px 0 0; }
 .flex { display: flex; align-items: center; gap: 8px; }
 .gap-between { justify-content: space-between; }
 

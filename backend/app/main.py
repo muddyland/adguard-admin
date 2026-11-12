@@ -35,6 +35,7 @@ from .routers import (
     users,
     zones,
 )
+from . import change_tracking  # noqa: F401  (registers the push-on-change hooks)
 from . import pki
 from .security import hash_password
 from .sync import sync_manager

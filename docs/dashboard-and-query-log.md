@@ -23,8 +23,9 @@ The **Dashboard** is the health view.
   hour up to 30 days, filterable by zone. Hover for the values at any point,
   or switch to the table view.
 
-**Sync now** triggers an immediate [reconciliation](concepts.md#reconciliation)
-pass, which also takes a fresh sample. The page refreshes itself every minute.
+**Sync now** starts a full [drift check](concepts.md#reconciliation) in the
+background, which also takes a fresh sample. The page refreshes when it finishes, and
+every minute otherwise.
 
 ## Traffic
 

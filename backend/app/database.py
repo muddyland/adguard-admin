@@ -70,6 +70,7 @@ _ADDED_COLUMNS = {
         "agent_state": "JSON",
         "lb_state": "JSON",
         "stats_snapshot": "JSON",
+        "managed_state": "JSON",
     },
     "zone": {
         "vip": "TEXT",

@@ -71,17 +71,23 @@ class Settings(BaseSettings):
     # Loopback port AdGuard serves DNS on when a dnsdist balancer shares its host.
     adguard_colocated_dns_port: int = 5335
 
-    # Reconciliation loop
+    # --- Syncing (see app.sync and docs/configuration.md#syncing) ----------- #
+    # Changes made here are pushed to the affected servers straight away, in
+    # the background. This waits a moment first so a burst of edits (an
+    # import, several quick saves) goes out as one push per server.
+    sync_push_delay_seconds: float = 1.0
+    # The drift check: every server is re-read and repaired this often, which
+    # catches edits made directly on an AdGuard box and servers that were
+    # offline when a change was pushed. Hosts and balancers are reconciled and
+    # metrics sampled on the same beat.
     sync_interval_seconds: int = 60
-    # How many servers to reconcile at once. The loop used to be strictly
-    # sequential, so a fleet of slow/unreachable servers could not finish a cycle
-    # within sync_interval_seconds.
+    # How many servers are talked to at once, by pushes and drift checks alike.
     sync_max_concurrency: int = 8
     # Per-request timeout when talking to an AdGuard instance.
     adguard_timeout_seconds: float = 10.0
-    # If True, the engine removes DNS rewrites on a server that are not part of
-    # the desired (managed) state. Off by default so we never touch records the
-    # admin app didn't create. Can be toggled per-server.
+    # Default "mirror" (prune) setting for new servers. Off: the app removes
+    # only what it added itself. On: it also removes rewrites, lists and
+    # blocked services that were set up by hand on the server.
     default_prune: bool = False
 
     # --- Automatic AdGuard Home updates (see app.updater) ------------------ #
@@ -264,6 +270,36 @@ def parse_compat_scope(value: str) -> tuple[str, str]:
     return (kind, selector)
 
 
+# Bounds for the sync settings. Outside them the app either hammers every
+# AdGuard box (and its brute-force lockout) or effectively stops repairing
+# drift, and both fail quietly, so startup refuses them instead.
+SYNC_INTERVAL_RANGE = (10, 86400)
+SYNC_PUSH_DELAY_RANGE = (0.0, 60.0)
+SYNC_CONCURRENCY_RANGE = (1, 64)
+ADGUARD_TIMEOUT_RANGE = (1.0, 120.0)
+
+
+def sync_setting_problems(s: Settings) -> list[str]:
+    problems: list[str] = []
+
+    def check(name: str, value: float, bounds: tuple[float, float], unit: str = "") -> None:
+        lo, hi = bounds
+        if not (lo <= value <= hi):
+            problems.append(f"{name}={value:g} is out of range; use {lo:g}–{hi:g}{unit}.")
+
+    check("SYNC_INTERVAL_SECONDS", s.sync_interval_seconds, SYNC_INTERVAL_RANGE, " seconds")
+    check("SYNC_PUSH_DELAY_SECONDS", s.sync_push_delay_seconds, SYNC_PUSH_DELAY_RANGE, " seconds")
+    check("SYNC_MAX_CONCURRENCY", s.sync_max_concurrency, SYNC_CONCURRENCY_RANGE)
+    check("ADGUARD_TIMEOUT_SECONDS", s.adguard_timeout_seconds, ADGUARD_TIMEOUT_RANGE, " seconds")
+    if not problems and s.adguard_timeout_seconds >= s.sync_interval_seconds:
+        problems.append(
+            f"ADGUARD_TIMEOUT_SECONDS ({s.adguard_timeout_seconds:g}) must be shorter than "
+            f"SYNC_INTERVAL_SECONDS ({s.sync_interval_seconds}); otherwise one unreachable "
+            "server makes every drift check overrun."
+        )
+    return problems
+
+
 def config_problems(s: Settings) -> list[str]:
     """Return a list of fatal misconfigurations. Empty means good to start.
 
@@ -310,6 +346,8 @@ def config_problems(s: Settings) -> list[str]:
             "CORS_ORIGINS contains '*', which cannot be combined with credentialed "
             "requests. List the exact origins instead."
         )
+
+    problems.extend(sync_setting_problems(s))
 
     try:
         parse_window(s.auto_update_window)

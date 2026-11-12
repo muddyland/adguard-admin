@@ -52,12 +52,13 @@ and reconciles it against the server via the AdGuard API:
 - The filtering engine itself is switched **on** if you've defined blocklists and it was
   off.
 
-By default nothing is removed — admin-defined filtering coexists with whatever is already
-on the box. Turn on **[Prune](concepts.md#prune)** for a server to make the admin app
+Admin-defined filtering coexists with whatever is already on the box. Lists and blocked
+services the app added are removed again when you delete them here; the server's own are
+left alone. Set a server to **[mirror](concepts.md#prune)** to make the admin app
 authoritative: lists not defined here are removed, and the blocked-services set is
 replaced with exactly the desired set.
 
-Changes land on the next cycle, or immediately with **Sync now**.
+Changes are pushed to the servers in scope about a second after you save.
 
 ## Importing existing filtering
 
