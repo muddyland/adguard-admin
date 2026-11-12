@@ -148,13 +148,13 @@ async def test_server_deleted_mid_cycle_is_skipped(session, monkeypatch):
 
     real = sync_mod._reconcile_one
 
-    async def delete_then_reconcile(server_id, *, dry_run):
+    async def delete_then_reconcile(server_id, **kwargs):
         with Session(engine) as inner:
             row = inner.get(Server, server_id)
             if row:
                 inner.delete(row)
                 inner.commit()
-        return await real(server_id, dry_run=dry_run)
+        return await real(server_id, **kwargs)
 
     monkeypatch.setattr(sync_mod, "_reconcile_one", delete_then_reconcile)
     results = await reconcile_all(force=True)

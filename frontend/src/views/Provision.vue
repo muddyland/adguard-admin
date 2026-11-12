@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import api from '../api'
+import { syncActivity, refreshSyncStatus } from '../syncActivity'
 import { useAuth } from '../stores/auth'
 import Modal from '../components/Modal.vue'
 
@@ -32,7 +33,7 @@ async function load() {
 
 function openForm() {
   form.value = { name: '', zone_id: null, role_adguard: true, role_dnsdist: false, method: 'docker',
-                 connect_address: '', agent_port: 8443, prune: false, auto_update: false,
+                 connect_address: '', agent_port: 8443, prune: !!syncActivity.status?.settings?.default_prune, auto_update: false,
                  expose_web_ui: false, vrrp_priority: 100, lb_mode: 'dnsdist' }
   error.value = ''
   result.value = null
@@ -83,7 +84,10 @@ async function remove(t) {
 
 function fmt(d) { return d ? new Date(d).toLocaleString() : '—' }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  refreshSyncStatus()
+})
 </script>
 
 <template>
@@ -216,7 +220,7 @@ onMounted(load)
       <template v-if="form.role_adguard">
         <div class="form-row checkbox-row">
           <input type="checkbox" id="prune" v-model="form.prune" />
-          <label for="prune" style="margin:0">Prune un-managed rewrites once managed</label>
+          <label for="prune" style="margin:0">Mirror exactly: also remove entries later added by hand on the server</label>
         </div>
         <div class="form-row checkbox-row">
           <input type="checkbox" id="auto-update" v-model="form.auto_update" />

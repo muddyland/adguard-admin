@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import api from '../api'
 import { useAuth } from '../stores/auth'
+import { syncActivity, onSyncSettled } from '../syncActivity'
 import ZoneBadge from '../components/ZoneBadge.vue'
 import SeriesChart from '../components/SeriesChart.vue'
 
@@ -21,7 +22,9 @@ const attention = ref([])
 const series = ref(null)
 const range = ref('24h')
 const chartZone = ref('')
-const syncing = ref(false)
+const starting = ref(false)
+// Busy while the drift check we asked for (or any push) is in flight.
+const syncing = computed(() => starting.value || syncActivity.busy)
 const msg = ref('')
 const loading = ref(true)
 let timer = null
@@ -59,25 +62,33 @@ async function refresh() {
 
 watch([range, chartZone], loadSeries)
 
+// Starts a full drift check in the background; the page refreshes when it settles.
 async function syncNow() {
-  syncing.value = true
+  starting.value = true
   msg.value = ''
   try {
     await api.post('/sync/run')
-    await refresh()
-    msg.value = 'Reconciliation complete'
+    msg.value = 'Sync started: every server is being checked and repaired.'
   } catch (e) {
-    msg.value = e.response?.data?.detail || 'Sync failed'
+    msg.value = e.response?.data?.detail || 'Sync failed to start'
   } finally {
-    syncing.value = false
+    starting.value = false
   }
 }
 
+let unsubscribe = null
 onMounted(async () => {
+  unsubscribe = onSyncSettled(() => {
+    if (msg.value.startsWith('Sync started')) msg.value = 'Sync complete'
+    refresh()
+  })
   await refresh()
   timer = setInterval(refresh, 60000)
 })
-onBeforeUnmount(() => timer && clearInterval(timer))
+onBeforeUnmount(() => {
+  if (timer) clearInterval(timer)
+  if (unsubscribe) unsubscribe()
+})
 
 // ---- derived ---------------------------------------------------------------
 const agentName = (id) => agents.value.find((a) => a.id === id)?.name || null

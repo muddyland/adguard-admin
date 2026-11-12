@@ -31,8 +31,9 @@ out to every server — and keep them that way.
 
 1. **Group** your AdGuard servers into [zones](concepts.md#zones) (`home`, `cloud`, `iot`…).
 2. **Define** DNS records once — [globally](concepts.md#scopes) or scoped to a zone.
-3. The **reconciliation engine** diffs desired vs. actual state on each server and
-   applies the difference, retrying offline servers until they converge.
+3. Saving pushes the change to the affected servers within about a second, in the
+   background. A periodic drift check repairs anything changed directly on a server and
+   retries offline servers until they converge.
 4. Watch it all from one **dashboard** and a combined **query log**.
 
 > The admin database is the **source of truth**. Records you manage here are owned by

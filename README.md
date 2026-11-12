@@ -22,9 +22,10 @@ server comes back online.
 - **Filtering** — manage **blocklists**, **allowlists** and **blocked services** at
   global / zone / server scope, with a built-in catalog of popular lists ready to enable;
   opt-in per server via *Manage filtering*.
-- **Reconciliation** — a background loop diffs desired vs. actual DNS rewrites (and
-  upstreams) on each server and applies the difference. Offline servers are retried
-  until they converge.
+- **Reconciliation** — saving anything pushes it to the affected servers within
+  about a second, in the background, and a periodic drift check repairs edits made
+  directly on a server. One refused change never blocks the rest, and offline servers
+  are retried until they converge.
 - **Import** — pull a server's existing rewrites *and* upstream config into the admin DB.
 - **Hosts & agents** — one-line, token-based provisioning installs a small **host agent**
   (mutual TLS, certificate issued against a key generated on the box). The control
@@ -96,9 +97,10 @@ desired(server) = { enabled global records } ∪ { enabled records in server.zon
 ```
 
 The engine reads the server's current DNS rewrites (`/control/rewrite/list`), adds
-anything missing, and — only if **prune** is enabled for that server — removes
-rewrites that aren't in the desired set. Prune is **off by default**, so the app
-never deletes records it didn't create unless you opt in per server.
+anything missing, and removes what it added earlier that you have since edited or
+deleted. With **mirror (prune)** on for a server it also removes rewrites it didn't
+add. Mirroring is **off by default**, so the app never deletes records it didn't
+create unless you opt in per server.
 
 ## Quick start (Docker)
 
@@ -263,7 +265,9 @@ docker run --rm adguard-admin-test ruff check app tests
 | CRUD | `/api/zones` | editor | Manage zones |
 | CRUD | `/api/servers` | editor | Manage servers (`/test` probes a server) |
 | CRUD | `/api/records` | editor | Manage DNS records |
-| POST | `/api/sync/run[/{id}]` | editor | Trigger reconciliation |
+| GET | `/api/sync/status` | any | Background sync activity, latest result per server, sync settings |
+| POST | `/api/sync/run[/{id}]` | editor | Start a sync now in the background (`202`); `?dry_run=true` waits and returns the would-be changes |
+| POST | `/api/sync/run/{id}/remove-unmanaged` | editor | Remove the server's unmanaged rewrites once |
 | GET | `/api/updates` | viewer | Fleet update posture |
 | POST | `/api/updates[/{id}]/run` | editor | Update AdGuard Home itself |
 | CRUD | `/api/users` | admin | Manage users |

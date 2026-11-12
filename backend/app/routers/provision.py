@@ -115,7 +115,7 @@ def create_token(payload: ProvisionRequest, _: RequireEditor, session: SessionDe
         name=payload.name,
         zone_id=payload.zone_id,
         method=payload.method,
-        prune=payload.prune,
+        prune=settings.default_prune if payload.prune is None else payload.prune,
         auto_update=(
             settings.auto_update_default if payload.auto_update is None else payload.auto_update
         ),

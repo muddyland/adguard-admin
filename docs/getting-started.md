@@ -75,8 +75,8 @@ sync state.
 ## 5. Add a DNS record
 
 Go to **DNS Records → + Add record**, e.g. `nas.lan → 192.168.1.10`, scope **global**.
-Within one [reconciliation](concepts.md#reconciliation) cycle (default 60s, or hit
-**Sync now**) it's pushed to every server.
+About a second later it's pushed to every server, and a notice in the bottom-right
+corner confirms it (see [reconciliation](concepts.md#reconciliation)).
 
 ![DNS records](images/records.png)
 

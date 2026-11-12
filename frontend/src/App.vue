@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuth } from './stores/auth'
 import { theme, toggleTheme } from './theme'
+import { syncActivity, dismissSummary } from './syncActivity'
 
 const route = useRoute()
 const router = useRouter()
@@ -29,6 +30,33 @@ const nav = [
 const editorNav = [
   { to: '/provision', label: 'Provisioning', icon: '✦' },
 ]
+
+// The "pushing changes" toast. Success fades on its own; a failure stays until
+// dismissed, because it means a server did not get the change.
+const syncToast = computed(() => {
+  const s = syncActivity
+  if (s.busy) {
+    const n = (s.status?.running?.length || 0) + (s.status?.queued?.length || 0)
+    return { kind: 'busy', text: n ? `Pushing changes to ${n} server${n === 1 ? '' : 's'}…` : 'Pushing changes…' }
+  }
+  const sum = s.summary
+  if (!sum) return null
+  if (sum.failed.length) {
+    const first = sum.failed[0]
+    const more = sum.failed.length > 1 ? ` (+${sum.failed.length - 1} more)` : ''
+    return { kind: 'failed', text: `${sum.failed.length} of ${sum.count} server${sum.count === 1 ? '' : 's'} not fully updated — ${first.name}: ${first.error}${more}` }
+  }
+  return { kind: 'ok', text: `Changes pushed to ${sum.count} server${sum.count === 1 ? '' : 's'}` }
+})
+let fadeTimer = null
+watch(() => syncActivity.summary, (sum) => {
+  clearTimeout(fadeTimer)
+  if (sum && !sum.failed.length) fadeTimer = setTimeout(dismissSummary, 4000)
+})
+function openFailed() {
+  dismissSummary()
+  router.push('/servers')
+}
 
 function logout() {
   auth.logout()
@@ -83,6 +111,14 @@ function logout() {
     </aside>
     <div class="main">
       <router-view />
+    </div>
+    <div v-if="syncToast" class="sync-toast" :class="syncToast.kind" role="status" aria-live="polite">
+      <span v-if="syncToast.kind === 'busy'" class="spinner dark"></span>
+      <span v-else-if="syncToast.kind === 'ok'">✓</span>
+      <span v-else>⚠</span>
+      <span class="sync-toast-text" :title="syncToast.text">{{ syncToast.text }}</span>
+      <button v-if="syncToast.kind === 'failed'" class="btn btn-sm" @click="openFailed">Servers</button>
+      <button v-if="syncToast.kind !== 'busy'" class="btn btn-sm btn-icon" aria-label="Dismiss" @click="dismissSummary">×</button>
     </div>
   </div>
   <router-view v-else />

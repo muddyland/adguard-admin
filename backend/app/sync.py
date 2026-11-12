@@ -1,19 +1,37 @@
-"""Reconciliation engine.
+"""Reconciliation engine and the background jobs that drive it.
 
 The admin database is the source of truth. For each enabled server we compute
-its *desired* set of DNS rewrites = (all enabled global records) + (all enabled
-records in the server's zone). We then diff against what's actually on the
-server and apply the difference. Servers that are offline are skipped and
-retried on the next loop, so state converges automatically once they come back.
+its *desired* state, (all enabled global records) + (all enabled records in
+the server's zone), plus upstreams and filtering when the server opts in. We
+then diff that against what is actually on the server and apply the
+difference.
+
+Two background jobs run the engine, and neither is ever awaited by a request:
+
+* **Push.** Saving a record, setting or server queues a push (see
+  app.change_tracking). After SYNC_PUSH_DELAY_SECONDS, so that a burst of edits
+  coalesces, the affected servers are reconciled. A change that arrives while
+  one of those servers is mid-pass is pushed again right after it, never
+  dropped.
+* **Drift check.** Every SYNC_INTERVAL_SECONDS every server is re-read and
+  repaired. That catches edits made directly on an AdGuard box and servers
+  that were offline when a change was pushed. Hosts, balancers and metrics
+  ride on the same beat.
+
+What the app put on each server is remembered (ManagedState), so deleting or
+editing a record here removes the old rewrite from the server even with prune
+off. Prune ("mirror") additionally removes things the app never added.
 """
 from __future__ import annotations
 
 import asyncio
 import ipaddress
 import logging
+import os
 import re
 import socket
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -40,6 +58,19 @@ from .security import decrypt_secret
 
 logger = logging.getLogger("adguard_admin.sync")
 
+# Session.info key that stops a commit from queueing a push (see
+# app.change_tracking). Set by the engine's own writes, which are already part
+# of a pass and would otherwise trigger a pointless second one.
+NO_PUSH = "adguard_admin.no_push"
+
+# Unmanaged rewrites listed per server. Enough to act on; bounded so a server
+# with thousands of hand-made rewrites cannot bloat every /api/servers reply.
+UNMANAGED_LIST_LIMIT = 200
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 @dataclass(frozen=True)
 class FilterSpec:
@@ -50,13 +81,66 @@ class FilterSpec:
 
 
 @dataclass
+class ManagedState:
+    """What this app has put on one server, persisted as Server.managed_state.
+
+    Prune off used to mean "only ever add", so a record edited or deleted here
+    left its old rewrite on every server indefinitely, and the server still
+    reported In sync. Remembering what we added lets us take back exactly our
+    own changes, while hand-made entries on the box stay untouched.
+    """
+    rewrites: set[tuple[str, str]] = field(default_factory=set)
+    filters: set[str] = field(default_factory=set)
+    whitelist_filters: set[str] = field(default_factory=set)
+    blocked_services: set[str] = field(default_factory=set)
+    # Informational: rewrites on the server that we neither want nor added.
+    unmanaged_rewrites: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_json(cls, data: dict | None) -> "ManagedState":
+        data = data if isinstance(data, dict) else {}
+        rewrites: set[tuple[str, str]] = set()
+        for item in data.get("rewrites") or []:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                rewrites.add((str(item[0]), str(item[1])))
+        return cls(
+            rewrites=rewrites,
+            filters={str(u) for u in data.get("filters") or []},
+            whitelist_filters={str(u) for u in data.get("whitelist_filters") or []},
+            blocked_services={str(i) for i in data.get("blocked_services") or []},
+            unmanaged_rewrites=[str(r) for r in data.get("unmanaged_rewrites") or []],
+        )
+
+    def to_json(self) -> dict:
+        return {
+            "rewrites": [list(k) for k in sorted(self.rewrites)],
+            "filters": sorted(self.filters),
+            "whitelist_filters": sorted(self.whitelist_filters),
+            "blocked_services": sorted(self.blocked_services),
+            "unmanaged_rewrites": self.unmanaged_rewrites[:UNMANAGED_LIST_LIMIT],
+        }
+
+    def copy(self) -> "ManagedState":
+        return ManagedState(
+            rewrites=set(self.rewrites),
+            filters=set(self.filters),
+            whitelist_filters=set(self.whitelist_filters),
+            blocked_services=set(self.blocked_services),
+            unmanaged_rewrites=list(self.unmanaged_rewrites),
+        )
+
+    def urls_for(self, key: str) -> set[str]:
+        return self.filters if key == "filters" else self.whitelist_filters
+
+
+@dataclass
 class ServerPlan:
     """Everything reconciliation needs, read in one short transaction.
 
-    The apply phase does only network I/O against this snapshot. Previously it
-    queried the database *between* HTTP calls, which meant a pooled SQLite
-    connection stayed checked out for the whole of a server's round-trips — with
-    several slow servers in flight the pool ran dry and API requests stalled.
+    The apply phase does only network I/O against this snapshot. Querying the
+    database between HTTP calls kept a pooled SQLite connection checked out
+    for the whole of a server's round-trips, and with several slow servers in
+    flight the pool ran dry and API requests stalled.
     """
     server_id: int
     name: str
@@ -67,10 +151,17 @@ class ServerPlan:
     prune: bool
     manage_upstreams: bool
     manage_filtering: bool
+    # Prune rewrites on this pass only (the "remove unmanaged rewrites" action).
+    prune_rewrites_once: bool = False
+    managed: ManagedState = field(default_factory=ManagedState)
     rewrites: set[Rewrite] = field(default_factory=set)
     upstream_lists: dict[str, list[str]] = field(default_factory=dict)
     filters: dict[str, list[FilterSpec]] = field(default_factory=dict)
     blocked_services: list[str] = field(default_factory=list)
+
+    @property
+    def prune_rewrites(self) -> bool:
+        return self.prune or self.prune_rewrites_once
 
 
 @dataclass
@@ -89,6 +180,9 @@ class ServerUpdates:
     last_synced: datetime | None = None
     cooldown_until: datetime | None = None
     clear_cooldown: bool = False
+    # None leaves the stored state alone (dry run, or the pass never got far
+    # enough to learn anything).
+    managed: ManagedState | None = None
 
 
 @dataclass
@@ -101,7 +195,10 @@ class ServerSyncResult:
     upstreams_changed: bool = False
     filtering_changed: bool = False
     error: str | None = None
+    # Individual changes the server refused; the rest of the pass still applied.
+    errors: list[str] = field(default_factory=list)
     version: str | None = None
+    finished_at: datetime | None = None
 
 
 def desired_rewrites_for_server(session: Session, server: Server) -> set[Rewrite]:
@@ -187,7 +284,7 @@ _FILTER_KINDS = [
 ]
 
 
-def build_plan(session: Session, server: Server) -> ServerPlan:
+def build_plan(session: Session, server: Server, *, prune_rewrites_once: bool = False) -> ServerPlan:
     """Snapshot everything the apply phase needs, in one short read.
 
     Deliberately eager: the alternative is querying between HTTP calls, which
@@ -203,6 +300,8 @@ def build_plan(session: Session, server: Server) -> ServerPlan:
         prune=server.prune,
         manage_upstreams=server.manage_upstreams,
         manage_filtering=server.manage_filtering,
+        prune_rewrites_once=prune_rewrites_once,
+        managed=ManagedState.from_json(server.managed_state),
         rewrites=desired_rewrites_for_server(session, server),
     )
 
@@ -250,15 +349,120 @@ def apply_updates(session: Session, server_id: int, updates: ServerUpdates) -> N
         server.cooldown_until = None
     elif updates.cooldown_until is not None:
         server.cooldown_until = updates.cooldown_until
+    if updates.managed is not None:
+        server.managed_state = updates.managed.to_json()
     session.add(server)
+    # Bookkeeping of a pass, not a change to desired state.
+    session.info[NO_PUSH] = True
     session.commit()
 
 
-async def _reconcile_filtering(plan: ServerPlan, client: AdGuardClient, *, dry_run: bool) -> bool:
-    """Apply blocklists, allowlists and blocked services. Returns True if anything
-    changed (or would change, in dry-run). Removals only happen when prune is on.
+# --------------------------------------------------------------------------- #
+# Apply phase
+# --------------------------------------------------------------------------- #
+_AUTH_CODES = (401, 403, 429)
 
-    Reads nothing from the database — everything comes from `plan`.
+
+def _ends_the_pass(exc: AdGuardError) -> bool:
+    """Whether an error means we cannot go on talking to this server at all.
+
+    Transport failures (no HTTP status) mean the box is gone; auth refusals
+    must stop at once so we don't deepen AdGuard's brute-force lockout. Any
+    other HTTP error is about the one request that got it: one invalid
+    upstream or rewrite must not stop every other change from being applied,
+    which is how one bad entry used to leave a server "offline" for good.
+    """
+    return exc.status_code is None or exc.status_code in _AUTH_CODES
+
+
+class _Pass:
+    """Per-server error collector for the apply phase."""
+
+    def __init__(self, dry_run: bool) -> None:
+        self.dry_run = dry_run
+        self.errors: list[str] = []
+
+    async def attempt(self, what: str, call) -> bool:
+        """Run one change. False (and an entry in errors) if the server refused it."""
+        if self.dry_run:
+            return True
+        try:
+            await call()
+            return True
+        except AdGuardError as exc:
+            if _ends_the_pass(exc):
+                raise
+            self.errors.append(f"{what}: {exc}")
+            return False
+
+
+def _label(r: Rewrite) -> str:
+    return f"{r.domain} -> {r.answer}"
+
+
+async def _reconcile_rewrites(
+    plan: ServerPlan, client: AdGuardClient, p: _Pass, result: ServerSyncResult, state: ManagedState
+) -> bool:
+    """Apply DNS rewrites and record ours in `state`. Returns True if anything differed."""
+    current = {r.key(): r for r in await client.list_rewrites()}
+    desired = {r.key(): r for r in plan.rewrites}
+    managed = plan.managed.rewrites
+
+    to_add = [desired[k] for k in sorted(desired) if k not in current]
+    # Ours to remove: what we added and no longer want. With prune, anything
+    # we don't want.
+    to_delete = [
+        k for k in sorted(current)
+        if k not in desired and (plan.prune_rewrites or k in managed)
+    ]
+
+    on_server = set(current)
+    # Adds first: an edited record's new answer is live before the old one goes.
+    for r in to_add:
+        if await p.attempt(f"add rewrite {_label(r)}", lambda r=r: client.add_rewrite(r)):
+            on_server.add(r.key())
+            result.added.append(_label(r))
+    for k in to_delete:
+        r = current[k]
+        if await p.attempt(f"remove rewrite {_label(r)}", lambda r=r: client.delete_rewrite(r)):
+            on_server.discard(k)
+            result.deleted.append(_label(r))
+
+    # Everything we want that is there, plus anything of ours that we failed
+    # to remove (so the next pass tries again).
+    state.rewrites = (set(desired) | managed) & on_server
+    leftover = on_server - set(desired) - state.rewrites
+    state.unmanaged_rewrites = sorted(_label(current[k]) for k in leftover if k in current)
+    return bool(to_add or to_delete)
+
+
+async def _reconcile_upstreams(plan: ServerPlan, client: AdGuardClient, p: _Pass) -> bool:
+    """Push upstream_dns, bootstrap_dns, fallback_dns and local_ptr_upstreams.
+
+    A list is only pushed when its desired set is non-empty, so a server's DNS
+    is never blanked out just because nothing is defined here. Returns True
+    when something differed.
+    """
+    info = await client.dns_info()
+    payload: dict = {}
+    for key, desired_vals in plan.upstream_lists.items():
+        if desired_vals and set(info.get(key) or []) != set(desired_vals):
+            payload[key] = desired_vals
+    # Ensure private resolvers actually take effect when we set them.
+    if "local_ptr_upstreams" in payload:
+        payload["use_private_ptr_resolvers"] = True
+    if payload:
+        await p.attempt("apply DNS settings", lambda: client.set_dns_config(payload))
+    return bool(payload)
+
+
+async def _reconcile_filtering(
+    plan: ServerPlan, client: AdGuardClient, p: _Pass, state: ManagedState
+) -> bool:
+    """Apply blocklists, allowlists and blocked services; record ours in `state`.
+
+    Returns True if anything differed. Lists and services the app added are
+    taken back when they are removed here; prune also removes ones it didn't add.
     """
     changed = False
     status = await client.filtering_status()
@@ -268,7 +472,9 @@ async def _reconcile_filtering(plan: ServerPlan, client: AdGuardClient, *, dry_r
         desired = plan.filters.get(key, [])
         if kind == FilterKind.blocklist:
             desired_block_enabled = sum(1 for f in desired if f.enabled)
+        managed = plan.managed.urls_for(key)
         current = {(it.get("url") or "").strip(): it for it in (status.get(key) or []) if it.get("url")}
+        on_server = set(current)
         desired_urls: set[str] = set()
         for f in desired:
             url = f.url.strip()
@@ -276,44 +482,67 @@ async def _reconcile_filtering(plan: ServerPlan, client: AdGuardClient, *, dry_r
             cur = current.get(url)
             if cur is None:
                 changed = True
-                if not dry_run:
-                    await client.filtering_add_url(f.name, url, whitelist)
+                if await p.attempt(f"add list {url}", lambda f=f, url=url: client.filtering_add_url(f.name, url, whitelist)):
+                    on_server.add(url)
                     # add_url always adds enabled; disable afterwards if needed.
                     if not f.enabled:
-                        await client.filtering_set_url(url, {"enabled": False, "name": f.name, "url": url}, whitelist)
+                        await p.attempt(f"disable list {url}", lambda f=f, url=url: client.filtering_set_url(
+                            url, {"enabled": False, "name": f.name, "url": url}, whitelist))
             elif bool(cur.get("enabled")) != f.enabled or (cur.get("name") or "") != f.name:
                 changed = True
-                if not dry_run:
-                    await client.filtering_set_url(url, {"enabled": f.enabled, "name": f.name, "url": url}, whitelist)
-        if plan.prune:
-            for url in current:
-                if url and url not in desired_urls:
-                    changed = True
-                    if not dry_run:
-                        await client.filtering_remove_url(url, whitelist)
+                await p.attempt(f"update list {url}", lambda f=f, url=url: client.filtering_set_url(
+                    url, {"enabled": f.enabled, "name": f.name, "url": url}, whitelist))
+        for url in sorted(current):
+            if url and url not in desired_urls and (plan.prune or url in managed):
+                changed = True
+                if await p.attempt(f"remove list {url}", lambda url=url: client.filtering_remove_url(url, whitelist)):
+                    on_server.discard(url)
+        ours = (desired_urls | managed) & on_server
+        if key == "filters":
+            state.filters = ours
+        else:
+            state.whitelist_filters = ours
 
     # Make sure the filtering engine itself is on when we manage blocklists.
     if desired_block_enabled and not status.get("enabled"):
         changed = True
-        if not dry_run:
-            await client.filtering_config(True, int(status.get("interval") or 24))
+        await p.attempt("enable filtering", lambda: client.filtering_config(True, int(status.get("interval") or 24)))
 
-    # Blocked services. Only act when we have a managed set, so we never wipe a
-    # server's services just because none are defined here (mirrors upstreams).
-    desired_ids = plan.blocked_services
-    if desired_ids:
+    # Blocked services. With nothing defined here and nothing of ours on the
+    # server, leave the server's own selection alone (as with upstreams).
+    desired_ids = set(plan.blocked_services)
+    managed_ids = plan.managed.blocked_services
+    if desired_ids or managed_ids:
         try:
             cur = await client.blocked_services_get()
-            cur_ids = set(cur.get("ids") or [])
-            target = set(desired_ids) if plan.prune else (cur_ids | set(desired_ids))
-            if target != cur_ids:
-                changed = True
-                if not dry_run:
-                    await client.blocked_services_update(sorted(target), cur.get("schedule"))
         except AdGuardError as exc:
-            logger.debug("blocked services not reconciled for %s: %s", plan.name, exc)
+            if _ends_the_pass(exc):
+                raise
+            # 404/405: an AdGuard too old to have the endpoint. Nothing to do.
+            if exc.status_code not in (404, 405):
+                p.errors.append(f"read blocked services: {exc}")
+            return changed
+        cur_ids = set(cur.get("ids") or [])
+        if plan.prune and desired_ids:
+            target = desired_ids
+        else:
+            target = (cur_ids - (managed_ids - desired_ids)) | desired_ids
+        if target != cur_ids:
+            changed = True
+            if await p.attempt("update blocked services", lambda: client.blocked_services_update(
+                    sorted(target), cur.get("schedule"))):
+                state.blocked_services = set(desired_ids)
+        else:
+            state.blocked_services = set(desired_ids)
 
     return changed
+
+
+def _summarise(errors: list[str]) -> str:
+    head = "; ".join(errors[:3])
+    more = len(errors) - 3
+    noun = "change failed" if len(errors) == 1 else "changes failed"
+    return f"{len(errors)} {noun}: {head}" + (f" (+{more} more)" if more > 0 else "")
 
 
 async def apply_plan(plan: ServerPlan, *, dry_run: bool = False) -> tuple[ServerSyncResult, ServerUpdates]:
@@ -327,7 +556,7 @@ async def apply_plan(plan: ServerPlan, *, dry_run: bool = False) -> tuple[Server
     )
     updates = ServerUpdates()
 
-    # Building the client can itself fail — decrypt_secret raises on a malformed
+    # Building the client can itself fail: decrypt_secret raises on a malformed
     # FERNET_KEY and verify_for raises ssl.SSLError on an unparseable pinned
     # cert. Both used to happen outside the try, so a single bad server aborted
     # the whole cycle and every server after it silently stopped reconciling.
@@ -347,11 +576,12 @@ async def apply_plan(plan: ServerPlan, *, dry_run: bool = False) -> tuple[Server
         updates.last_error = f"Server configuration error: {exc}"
         return result, updates
 
+    p = _Pass(dry_run)
     try:
         status = await client.status()
         result.version = status.get("version")
         updates.version = result.version
-        updates.last_seen = datetime.now(timezone.utc)
+        updates.last_seen = _utcnow()
 
         # Update-available check (best-effort; uses AdGuard's cached result).
         try:
@@ -364,80 +594,72 @@ async def apply_plan(plan: ServerPlan, *, dry_run: bool = False) -> tuple[Server
             # then never reports a new release, which is not the same as being
             # current. Record it so the UI can say which one it is.
             updates.update_check_disabled = bool(vinfo.get("disabled"))
-        except AdGuardError:
-            pass  # update checks may be disabled; don't fail the sync
+        except AdGuardError as exc:
+            if exc.status_code in _AUTH_CODES:
+                raise
+            # Update checks may be disabled or unreachable; never fail the sync.
 
-        current = set(await client.list_rewrites())
-        desired_keys = {r.key() for r in plan.rewrites}
-        current_keys = {r.key() for r in current}
+        # Each area is applied independently: a refusal in one (an upstream
+        # AdGuard rejects, say) must not stop the others from converging.
+        state = plan.managed.copy()
+        changed = False
+        try:
+            changed |= await _reconcile_rewrites(plan, client, p, result, state)
+        except AdGuardError as exc:
+            if _ends_the_pass(exc):
+                raise
+            p.errors.append(f"read rewrites: {exc}")
 
-        to_add = [r for r in plan.rewrites if r.key() not in current_keys]
-        # Only prune records we'd otherwise manage, unless prune is enabled.
-        to_delete = (
-            [r for r in current if r.key() not in desired_keys]
-            if plan.prune
-            else []
-        )
-
-        if not dry_run:
-            for r in to_add:
-                await client.add_rewrite(r)
-            for r in to_delete:
-                await client.delete_rewrite(r)
-
-        result.added = [f"{r.domain} -> {r.answer}" for r in to_add]
-        result.deleted = [f"{r.domain} -> {r.answer}" for r in to_delete]
-        result.status = SyncStatus.online
-
-        # Optionally reconcile DNS config (opt-in per server): upstream_dns,
-        # bootstrap_dns, fallback_dns and local_ptr_upstreams (private resolvers).
-        # We only push a list when its desired set is non-empty, so we never blank
-        # out a server's config just because nothing is defined here.
-        upstreams_in_sync = True
         if plan.manage_upstreams:
-            info = await client.dns_info()
-            payload: dict = {}
-            for key, desired_vals in plan.upstream_lists.items():
-                if desired_vals and set(info.get(key) or []) != set(desired_vals):
-                    payload[key] = desired_vals
-            # Ensure private resolvers actually take effect when we set them.
-            if "local_ptr_upstreams" in payload:
-                payload["use_private_ptr_resolvers"] = True
-            if payload:
-                upstreams_in_sync = False
-                if not dry_run:
-                    await client.set_dns_config(payload)
-        result.upstreams_changed = not upstreams_in_sync
+            try:
+                result.upstreams_changed = await _reconcile_upstreams(plan, client, p)
+            except AdGuardError as exc:
+                if _ends_the_pass(exc):
+                    raise
+                p.errors.append(f"read DNS settings: {exc}")
 
-        # Optionally reconcile filtering (opt-in per server): blocklists,
-        # allowlists and blocked services.
-        filtering_in_sync = True
         if plan.manage_filtering:
-            filtering_changed = await _reconcile_filtering(plan, client, dry_run=dry_run)
-            filtering_in_sync = not filtering_changed
-        result.filtering_changed = not filtering_in_sync
+            try:
+                result.filtering_changed = await _reconcile_filtering(plan, client, p, state)
+            except AdGuardError as exc:
+                if _ends_the_pass(exc):
+                    raise
+                p.errors.append(f"read filtering: {exc}")
+        changed |= result.upstreams_changed or result.filtering_changed
 
+        result.status = SyncStatus.online
+        result.errors = list(p.errors)
         updates.status = SyncStatus.online
-        updates.in_sync = not to_add and not to_delete and upstreams_in_sync and filtering_in_sync
-        updates.last_error = None
+        if dry_run:
+            # Nothing was applied: in sync means there was nothing to apply.
+            updates.in_sync = not changed and not p.errors
+        else:
+            # Everything that differed was just applied; only failures remain.
+            updates.in_sync = not p.errors
+            updates.last_synced = _utcnow()
+            updates.managed = state
+        updates.last_error = _summarise(p.errors) if p.errors else None
         updates.clear_cooldown = True  # healthy again
-        if not dry_run:
-            updates.last_synced = datetime.now(timezone.utc)
 
     except AdGuardError as exc:
         logger.warning("reconcile failed for %s: %s", plan.name, exc)
-        result.status = SyncStatus.error if exc.status_code in (401, 403, 429) else SyncStatus.offline
+        result.status = SyncStatus.error if exc.status_code is not None else SyncStatus.offline
         result.error = str(exc)
+        result.errors = list(p.errors)
         updates.in_sync = False
-        if exc.status_code in (401, 403, 429):
+        if exc.status_code in _AUTH_CODES:
             # Auth rejected / rate-limited: back off so we don't deepen the lockout.
             secs = exc.retry_after or (900 if exc.status_code == 429 else 300)
-            updates.cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=secs)
+            updates.cooldown_until = _utcnow() + timedelta(seconds=secs)
             updates.status = SyncStatus.error
             if exc.status_code == 429:
                 updates.last_error = f"Auth rate-limited by AdGuard (429); backing off ~{secs // 60}m. Check the server's credentials."
             else:
                 updates.last_error = f"Authentication failed (HTTP {exc.status_code}); retrying in ~{secs // 60}m. Check the server's credentials."
+        elif exc.status_code is not None:
+            # Reachable, but AdGuard itself is failing (e.g. 500 on /status).
+            updates.status = SyncStatus.error
+            updates.last_error = str(exc)
         else:
             updates.status = SyncStatus.offline
             updates.last_error = str(exc)
@@ -454,14 +676,16 @@ async def apply_plan(plan: ServerPlan, *, dry_run: bool = False) -> tuple[Server
     return result, updates
 
 
-async def reconcile_server(session: Session, server: Server, *, dry_run: bool = False) -> ServerSyncResult:
+async def reconcile_server(
+    session: Session, server: Server, *, dry_run: bool = False, prune_rewrites_once: bool = False
+) -> ServerSyncResult:
     """Reconcile one server: snapshot -> network -> persist.
 
     The session's connection is released back to the pool before any network
     I/O and only re-acquired to write the outcome, so a slow or unreachable
-    server no longer ties up a database connection for the whole exchange.
+    server never ties up a database connection for the whole exchange.
     """
-    plan = build_plan(session, server)
+    plan = build_plan(session, server, prune_rewrites_once=prune_rewrites_once)
     server_id = plan.server_id
     # Ends the read transaction, returning the connection to the pool.
     session.commit()
@@ -471,9 +695,13 @@ async def reconcile_server(session: Session, server: Server, *, dry_run: bool = 
     apply_updates(session, server_id, updates)
     if server in session:
         session.refresh(server)
+    result.finished_at = _utcnow()
     return result
 
 
+# --------------------------------------------------------------------------- #
+# Server-hostname records
+# --------------------------------------------------------------------------- #
 def _host_from_url(url: str) -> str | None:
     try:
         u = url if "://" in url else "//" + url
@@ -490,26 +718,42 @@ def _is_ip(host: str) -> bool:
         return False
 
 
-def reconcile_hostname_records() -> None:
+def _resolve(host: str) -> str | None:
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
+        logger.debug("could not resolve server hostname %s", host)
+        return None
+
+
+def _resolve_all(hosts: set[str]) -> dict[str, str]:
+    """Resolve in parallel: one slow lookup used to hold up every other."""
+    if not hosts:
+        return {}
+    ordered = sorted(hosts)
+    with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as pool:
+        answers = list(pool.map(_resolve, ordered))
+    return {h: ip for h, ip in zip(ordered, answers) if ip}
+
+
+def reconcile_hostname_records() -> bool:
     """Auto-maintain global rewrites mapping each server's hostname URL to its IP,
     so every server can resolve the others by name. Servers given by bare IP are
     skipped. User-defined records of the same name are left untouched. Blocking
-    DNS lookups here are fine — this runs in a worker thread.
+    DNS lookups here are fine; this runs in a worker thread.
+
+    Returns True when a record changed (every server then needs it pushed).
     """
     with Session(engine) as session:
-        servers = session.exec(select(Server)).all()
         managed_hostnames: set[str] = set()
-        resolved: dict[str, str] = {}
-        for srv in servers:
+        for srv in session.exec(select(Server)).all():
             host = _host_from_url(srv.url)
             if not host or _is_ip(host):
                 continue
-            host = host.lower()
-            managed_hostnames.add(host)
-            try:
-                resolved[host] = socket.gethostbyname(host)
-            except OSError:
-                logger.debug("could not resolve server hostname %s", host)
+            managed_hostnames.add(host.lower())
+        # Give the connection back while the lookups run.
+        session.commit()
+        resolved = _resolve_all(managed_hostnames)
 
         autos = {r.domain: r for r in session.exec(
             select(DNSRecord).where(DNSRecord.managed == True)  # noqa: E712
@@ -531,7 +775,7 @@ def reconcile_hostname_records() -> None:
                 changed = True
             elif rec.answer != ip:
                 rec.answer = ip
-                rec.updated_at = datetime.now(timezone.utc)
+                rec.updated_at = _utcnow()
                 session.add(rec)
                 changed = True
 
@@ -542,30 +786,45 @@ def reconcile_hostname_records() -> None:
                 changed = True
 
         if changed:
+            # Our caller pushes the result itself, to every server.
+            session.info[NO_PUSH] = True
             session.commit()
+        return changed
+
+
+# --------------------------------------------------------------------------- #
+# Running passes
+# --------------------------------------------------------------------------- #
+def _cooling_down(server: Server, now: datetime) -> bool:
+    cu = server.cooldown_until
+    if not cu:
+        return False
+    if cu.tzinfo is None:
+        cu = cu.replace(tzinfo=timezone.utc)
+    return cu > now
+
+
+def _not_ready(server: Server) -> bool:
+    # An agent-managed host whose AdGuard role is still installing has nothing
+    # to talk to yet; the host pass records that on the row.
+    return server.agent_id is not None and (server.agent_state or {}).get("state") != "ready"
 
 
 def _due_servers(force: bool, only_server_id: int | None) -> list[int]:
     """Ids of enabled servers that are due this cycle. Read in its own short
     session so we don't hold a connection open across the network I/O below."""
-    now = datetime.now(timezone.utc)
+    now = _utcnow()
     with Session(engine) as session:
         stmt = select(Server).where(Server.enabled == True)  # noqa: E712
         if only_server_id is not None:
             stmt = stmt.where(Server.id == only_server_id)
         due: list[int] = []
         for server in session.exec(stmt).all():
-            # An agent-managed host whose AdGuard role is still installing has
-            # nothing to talk to yet; the host pass records that on the row.
-            if server.agent_id is not None and (server.agent_state or {}).get("state") != "ready":
+            if _not_ready(server):
                 continue
             # Honor an auth/rate-limit cooldown (unless this is a forced/manual run).
-            if not force and server.cooldown_until:
-                cu = server.cooldown_until
-                if cu.tzinfo is None:
-                    cu = cu.replace(tzinfo=timezone.utc)
-                if cu > now:
-                    continue
+            if not force and _cooling_down(server, now):
+                continue
             due.append(server.id)
         return due
 
@@ -573,9 +832,13 @@ def _due_servers(force: bool, only_server_id: int | None) -> list[int]:
 # One lock per server. This is the only mutual exclusion reconciliation actually
 # needs: two concurrent passes over the *same* server would compute the same diff
 # and both apply it. A single global lock also prevented that, but it made a
-# manual "Sync now" queue behind the entire in-flight fleet cycle, so the request
-# hung for as long as the slowest server's timeouts took.
+# manual "Sync now" queue behind the entire in-flight fleet cycle.
 _server_locks: dict[int, asyncio.Lock] = {}
+
+# Live activity, for /api/sync/status. Only ever touched on the event loop.
+_running: set[int] = set()
+_queued: set[int] = set()
+_latest: dict[int, ServerSyncResult] = {}
 
 
 def lock_for(server_id: int) -> asyncio.Lock:
@@ -590,16 +853,25 @@ def lock_for(server_id: int) -> asyncio.Lock:
     return lock
 
 
+def forget_activity() -> None:
+    """Drop the in-memory activity record (tests; a fresh start)."""
+    _running.clear()
+    _queued.clear()
+    _latest.clear()
 
-async def _reconcile_one(server_id: int, *, dry_run: bool) -> ServerSyncResult | None:
+
+async def _reconcile_one(
+    server_id: int, *, dry_run: bool, wait: bool = False, prune_rewrites_once: bool = False
+) -> ServerSyncResult | None:
     """Reconcile a single server, never raising.
 
-    Skips the server if another pass is already mid-flight for it, rather than
-    waiting: the caller is either the periodic loop (which will come back around
-    anyway) or a manual trigger (which should answer promptly).
+    By default skips the server if another pass is already mid-flight for it:
+    the drift check will come back around anyway. Pushes pass wait=True and
+    queue behind it instead, because their change may postdate the snapshot
+    the running pass took.
     """
     lock = lock_for(server_id)
-    if lock.locked():
+    if lock.locked() and not wait:
         logger.info("server id=%s is already reconciling; skipping this pass", server_id)
         return ServerSyncResult(
             server_id=server_id,
@@ -609,32 +881,41 @@ async def _reconcile_one(server_id: int, *, dry_run: bool) -> ServerSyncResult |
         )
 
     async with lock:
+        if not dry_run:
+            _running.add(server_id)
         try:
             # The session is deliberately NOT held across the HTTP calls below;
-            # see reconcile_server. Holding one checked a pooled SQLite
-            # connection out for the full duration of every server's network
-            # round-trips, which starved API requests once a few servers were slow.
+            # see reconcile_server.
             with Session(engine) as session:
                 server = session.get(Server, server_id)
                 if server is None:  # deleted mid-cycle
+                    _latest.pop(server_id, None)
                     return None
-                return await reconcile_server(session, server, dry_run=dry_run)
+                result = await reconcile_server(
+                    session, server, dry_run=dry_run, prune_rewrites_once=prune_rewrites_once
+                )
         except Exception as exc:
             # Last line of defence. One server must never take down the cycle.
             logger.exception("reconcile of server id=%s failed outright", server_id)
-            return ServerSyncResult(
+            result = ServerSyncResult(
                 server_id=server_id,
                 server_name=f"server #{server_id}",
                 status=SyncStatus.error,
                 error=str(exc),
+                finished_at=_utcnow(),
             )
+        finally:
+            _running.discard(server_id)
+        if not dry_run:
+            _latest[server_id] = result
+        return result
 
 
 async def reconcile_all(
     *, dry_run: bool = False, only_server_id: int | None = None, force: bool = False
 ) -> list[ServerSyncResult]:
     # Refresh server-hostname records first so they're part of this cycle's
-    # desired state. Run in a thread — gethostbyname blocks.
+    # desired state. Run in a thread: gethostbyname blocks.
     if not dry_run:
         try:
             await asyncio.to_thread(reconcile_hostname_records)
@@ -663,14 +944,38 @@ async def reconcile_all(
             await _reconcile_balancers_safely(limit)
         return []
 
-    # Bounded fan-out. Strictly sequential reconciliation could not finish a
-    # cycle within sync_interval_seconds once a handful of servers were slow or
-    # unreachable (each burns the full per-request timeout).
-    semaphore = asyncio.Semaphore(limit)
+    results = await _reconcile_many(server_ids, limit=limit, dry_run=dry_run)
+
+    # Balancers last, so a server that first became ready above is already a
+    # backend when its zone's dnsdist config is rendered.
+    if not dry_run and only_server_id is None:
+        await _reconcile_balancers_safely(limit)
+    return results
+
+
+async def _reconcile_many(
+    server_ids: list[int], *, limit: int, dry_run: bool = False,
+    wait: bool = False, prune_once: set[int] | None = None,
+) -> list[ServerSyncResult]:
+    """Bounded fan-out over servers.
+
+    Strictly sequential reconciliation could not finish a cycle within the
+    interval once a handful of servers were slow or unreachable (each burns the
+    full per-request timeout).
+    """
+    semaphore = asyncio.Semaphore(max(1, limit))
+    prune_once = prune_once or set()
 
     async def _guarded(server_id: int) -> ServerSyncResult | None:
-        async with semaphore:
-            return await _reconcile_one(server_id, dry_run=dry_run)
+        try:
+            async with semaphore:
+                _queued.discard(server_id)
+                return await _reconcile_one(
+                    server_id, dry_run=dry_run, wait=wait,
+                    prune_rewrites_once=server_id in prune_once,
+                )
+        finally:
+            _queued.discard(server_id)
 
     settled = await asyncio.gather(
         *(_guarded(sid) for sid in server_ids), return_exceptions=True
@@ -679,7 +984,7 @@ async def reconcile_all(
     results: list[ServerSyncResult] = []
     for server_id, item in zip(server_ids, settled):
         if isinstance(item, BaseException):
-            logger.exception(
+            logger.error(
                 "reconcile task for server id=%s raised", server_id, exc_info=item
             )
             results.append(ServerSyncResult(
@@ -688,11 +993,6 @@ async def reconcile_all(
             ))
         elif item is not None:
             results.append(item)
-
-    # Balancers last, so a server that first became ready above is already a
-    # backend when its zone's dnsdist config is rendered.
-    if not dry_run and only_server_id is None:
-        await _reconcile_balancers_safely(limit)
     return results
 
 
@@ -711,32 +1011,174 @@ async def _reconcile_balancers_safely(limit: int) -> None:
         logger.exception("load balancer reconcile failed")
 
 
-class SyncManager:
-    """Owns the background reconcile loop."""
+# --------------------------------------------------------------------------- #
+# Pushes
+# --------------------------------------------------------------------------- #
+@dataclass
+class PushRequest:
+    """Which servers a change affects. Requests merge, so a burst of edits
+    becomes one push per server."""
+    all_servers: bool = False
+    zone_ids: set[int] = field(default_factory=set)
+    server_ids: set[int] = field(default_factory=set)
+    # Re-resolve server-hostname records first (a server was added or moved).
+    hostnames: bool = False
+    # Also reconcile hosts and balancers (a server's zone, port or state moved).
+    hosts: bool = False
+    # Include servers the last pass found offline. Pushes skip them by default
+    # (each would burn a full timeout); the drift check retries them anyway.
+    include_offline: bool = False
+    # Bypass an auth cooldown (an explicit "Sync now").
+    force: bool = False
+    # Servers to prune rewrites on, this pass only.
+    prune_once: set[int] = field(default_factory=set)
 
-    # How long to wait for an in-flight cycle during shutdown before cancelling.
+    def merge(self, other: "PushRequest") -> None:
+        self.all_servers |= other.all_servers
+        self.zone_ids |= other.zone_ids
+        self.server_ids |= other.server_ids
+        self.hostnames |= other.hostnames
+        self.hosts |= other.hosts
+        self.include_offline |= other.include_offline
+        self.force |= other.force
+        self.prune_once |= other.prune_once
+
+    def empty(self) -> bool:
+        return not (self.all_servers or self.zone_ids or self.server_ids
+                    or self.hostnames or self.hosts or self.prune_once)
+
+
+def _push_targets(req: PushRequest) -> list[int]:
+    now = _utcnow()
+    with Session(engine) as session:
+        out: list[int] = []
+        for s in session.exec(select(Server).where(Server.enabled == True)).all():  # noqa: E712
+            wanted = (
+                req.all_servers
+                or s.id in req.server_ids
+                or s.id in req.prune_once
+                or (s.zone_id is not None and s.zone_id in req.zone_ids)
+            )
+            if not wanted or _not_ready(s):
+                continue
+            if not req.force and _cooling_down(s, now):
+                continue
+            if s.status == SyncStatus.offline and not (req.include_offline or req.force):
+                continue
+            out.append(s.id)
+        return sorted(out)
+
+
+def _lock_path() -> str | None:
+    url = settings.database_url
+    if not url.startswith("sqlite:///"):
+        return None
+    path = url[len("sqlite:///"):]
+    if not path or path == ":memory:":
+        return None
+    return os.path.abspath(path) + ".sync.lock"
+
+
+class SyncManager:
+    """Owns the background drift check and the push worker."""
+
+    # How long to wait for in-flight work during shutdown before cancelling.
     SHUTDOWN_GRACE_SECONDS = 15.0
 
     def __init__(self) -> None:
         self._task: asyncio.Task | None = None
+        self._push_task: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stop = asyncio.Event()
+        self._cycle_wake = asyncio.Event()
+        self._push_wake = asyncio.Event()
         # Guards the *periodic* cycle only, and is never waited on: if a cycle
         # overruns the interval we skip the next tick rather than queueing more.
-        # Correctness against concurrent passes over the same server is handled
-        # by the per-server locks in _reconcile_one, so callers never block on
-        # the whole fleet.
+        # Concurrent passes over the same server are prevented by the
+        # per-server locks, so callers never block on the whole fleet.
         self._cycle_lock = asyncio.Lock()
+        self._cycle_force = False
+        self._pending = PushRequest()
+        self._pushing = False
+        self._lock_fh = None
+        # "running", "stopped", or "standby" (another process owns syncing).
+        self.state = "stopped"
         self.last_run: datetime | None = None
         self.last_results: list[ServerSyncResult] = []
+        self.last_push: datetime | None = None
 
     @property
     def cycle_in_progress(self) -> bool:
         return self._cycle_lock.locked()
 
+    @property
+    def running(self) -> bool:
+        return self.state == "running"
+
+    # ---- requests (safe to call from any thread) ---------------------------
+    def _call_on_loop(self, fn, *args) -> bool:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return False
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            fn(*args)
+        else:
+            # Sync endpoints run in the threadpool; hand the work to the loop.
+            try:
+                loop.call_soon_threadsafe(fn, *args)
+            except RuntimeError:  # loop closed under us (shutdown)
+                return False
+        return True
+
+    def request(self, req: PushRequest) -> bool:
+        """Queue a push. Returns False when no background job runs in this process."""
+        if req.empty():
+            return False
+        return self._call_on_loop(self._enqueue, req)
+
+    def request_full(self, *, force: bool = False) -> bool:
+        """Run a full drift check now, or right after the one in progress."""
+        return self._call_on_loop(self._wake_cycle, force)
+
+    def _enqueue(self, req: PushRequest) -> None:
+        self._pending.merge(req)
+        self._push_wake.set()
+
+    def _wake_cycle(self, force: bool) -> None:
+        self._cycle_force |= force
+        self._cycle_wake.set()
+
+    # ---- status ------------------------------------------------------------
+    def snapshot(self) -> dict:
+        return {
+            "state": self.state,
+            "last_run": self.last_run,
+            "last_push": self.last_push,
+            "results": [r.__dict__ for r in self.last_results],
+            "cycle_running": self.cycle_in_progress,
+            "cycle_requested": self.running and self._cycle_wake.is_set(),
+            "push_pending": self._pushing or not self._pending.empty(),
+            "running": sorted(_running),
+            "queued": sorted(_queued),
+            "servers": {str(sid): r.__dict__ for sid, r in _latest.items()},
+            "settings": {
+                "push_delay_seconds": settings.sync_push_delay_seconds,
+                "interval_seconds": settings.sync_interval_seconds,
+                "max_concurrency": settings.sync_max_concurrency,
+                "adguard_timeout_seconds": settings.adguard_timeout_seconds,
+                "default_prune": settings.default_prune,
+            },
+        }
+
+    # ---- full cycles ---------------------------------------------------------
     async def run_once(
         self, *, dry_run: bool = False, only_server_id: int | None = None, force: bool = False
     ) -> list[ServerSyncResult]:
-        """Run a reconcile pass now.
+        """Run a reconcile pass now and wait for it (dry runs, tests, the loop).
 
         Does not wait for an in-flight periodic cycle. Any server that cycle is
         currently working on is reported as already-in-progress and left alone.
@@ -746,7 +1188,7 @@ class SyncManager:
         )
         if not dry_run and only_server_id is None:
             self.last_results = results
-            self.last_run = datetime.now(timezone.utc)
+            self.last_run = _utcnow()
             # Samples ride on the cycle: every server and agent was just asked
             # for its state, so one more stats call per server is cheap, and
             # the balancer rows are at their freshest.
@@ -766,12 +1208,15 @@ class SyncManager:
             )
             return
         async with self._cycle_lock:
-            await self.run_once()
+            force, self._cycle_force = self._cycle_force, False
+            self._cycle_wake.clear()
+            await self.run_once(force=force)
 
-    async def _loop(self) -> None:
+    async def _cycle_body(self) -> None:
         logger.info(
-            "sync loop started (interval=%ss, concurrency=%s)",
-            settings.sync_interval_seconds, settings.sync_max_concurrency,
+            "sync started: changes pushed after %gs, drift check every %ss, concurrency %s",
+            settings.sync_push_delay_seconds, settings.sync_interval_seconds,
+            settings.sync_max_concurrency,
         )
         while not self._stop.is_set():
             try:
@@ -781,35 +1226,164 @@ class SyncManager:
             except Exception:
                 logger.exception("reconcile_all crashed")
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=settings.sync_interval_seconds)
+                await asyncio.wait_for(self._cycle_wake.wait(), timeout=settings.sync_interval_seconds)
             except asyncio.TimeoutError:
                 pass
 
+    # ---- pushes --------------------------------------------------------------
+    async def _debounce(self) -> None:
+        """Wait until edits stop arriving for SYNC_PUSH_DELAY_SECONDS.
+
+        Capped, so a steady trickle of edits cannot postpone the push forever.
+        """
+        delay = settings.sync_push_delay_seconds
+        if delay <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(delay * 5, delay + 5)
+        while not self._stop.is_set():
+            self._push_wake.clear()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._push_wake.wait(), timeout=min(delay, remaining))
+            except asyncio.TimeoutError:
+                return
+
+    async def _push_body(self) -> None:
+        while not self._stop.is_set():
+            await self._push_wake.wait()
+            if self._stop.is_set():
+                return
+            await self._debounce()
+            self._push_wake.clear()
+            req, self._pending = self._pending, PushRequest()
+            if req.empty():
+                continue
+            self._pushing = True
+            try:
+                await self.push_now(req)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("push failed")
+            finally:
+                self._pushing = False
+
+    async def push_now(self, req: PushRequest) -> list[ServerSyncResult]:
+        """Push one request and wait for it. The worker's body; tests call it directly."""
+        from . import hosts
+
+        limit = max(1, settings.sync_max_concurrency)
+        if req.hostnames:
+            try:
+                if await asyncio.to_thread(reconcile_hostname_records):
+                    req.all_servers = True
+            except Exception:
+                logger.exception("hostname record reconcile failed")
+        if req.hosts:
+            try:
+                await hosts.reconcile_hosts(limit=limit)
+            except Exception:
+                logger.exception("host reconcile failed")
+
+        ids = await asyncio.to_thread(_push_targets, req)
+        _queued.update(ids)
+        if ids:
+            logger.info("pushing changes to %d server(s)", len(ids))
+        results = await _reconcile_many(ids, limit=limit, wait=True, prune_once=req.prune_once)
+
+        if req.hosts:
+            await _reconcile_balancers_safely(limit)
+        self.last_push = _utcnow()
+        return results
+
+    # ---- lifecycle -------------------------------------------------------------
+    def _acquire_process_lock(self) -> bool:
+        """Only one process may run the background jobs against a database.
+
+        The locks above are in-process, so a second worker (uvicorn --workers,
+        or two containers on one volume) would run its own passes over the same
+        servers and apply every diff twice. The OS drops the lock when the
+        process dies, so a crash never leaves it stale.
+        """
+        path = _lock_path()
+        if path is None:
+            return True
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - not POSIX
+            return True
+        try:
+            fh = open(path, "a+")
+        except OSError as exc:
+            logger.warning("could not open sync lock %s (%s); continuing without it", path, exc)
+            return True
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._lock_fh = fh
+        return True
+
+    def _release_process_lock(self) -> None:
+        fh, self._lock_fh = self._lock_fh, None
+        if fh is not None:
+            try:
+                fh.close()  # closing drops the flock
+            except OSError:
+                pass
+
     def start(self) -> None:
-        if self._task is None or self._task.done():
-            self._stop.clear()
-            self._task = asyncio.create_task(self._loop())
+        if self._task is not None and not self._task.done():
+            return
+        if not self._acquire_process_lock():
+            self.state = "standby"
+            logger.error(
+                "Another AdGuard Admin process is already syncing this database (%s is locked). "
+                "This one serves the UI and API only, and its changes reach servers on the other "
+                "process's next drift check. Run one worker per database.", _lock_path(),
+            )
+            return
+        self._loop = asyncio.get_running_loop()
+        # Fresh events: an asyncio.Event binds to the loop it is first used on.
+        self._stop = asyncio.Event()
+        self._cycle_wake = asyncio.Event()
+        self._push_wake = asyncio.Event()
+        self._pending = PushRequest()
+        self._task = asyncio.create_task(self._cycle_body())
+        self._push_task = asyncio.create_task(self._push_body())
+        self.state = "running"
 
     async def stop(self) -> None:
         self._stop.set()
-        task = self._task
-        if not task:
-            return
-        # Don't let shutdown block for a whole cycle over slow servers.
+        self._push_wake.set()
+        self._cycle_wake.set()
+        self._loop = None
+        tasks = [t for t in (self._task, self._push_task) if t]
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=self.SHUTDOWN_GRACE_SECONDS)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "sync loop did not finish within %ss; cancelling",
-                self.SHUTDOWN_GRACE_SECONDS,
-            )
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: B014 - shutdown path
-                pass
+            if tasks:
+                # Don't let shutdown block for a whole cycle over slow servers.
+                done, pending = await asyncio.wait(tasks, timeout=self.SHUTDOWN_GRACE_SECONDS)
+                if pending:
+                    logger.warning(
+                        "sync did not finish within %ss; cancelling",
+                        self.SHUTDOWN_GRACE_SECONDS,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    for task in pending:
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):  # noqa: B014 - shutdown path
+                            pass
         finally:
             self._task = None
+            self._push_task = None
+            self._release_process_lock()
+            self.state = "stopped"
 
 
 sync_manager = SyncManager()

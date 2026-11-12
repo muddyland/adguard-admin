@@ -515,7 +515,9 @@ def attention(session: Session, *, last_sync: datetime | None) -> list[dict]:
                 continue
             add("critical", "server", s.id, s.name, s.last_error or f"server is {s.status.value}", "/servers")
         elif s.status == SyncStatus.online and not s.in_sync:
-            add("warning", "server", s.id, s.name, "configuration drift: not in sync", "/servers")
+            # Say why when the last pass knows (a change the server refused).
+            detail = f": {s.last_error}" if s.last_error else ": not in sync"
+            add("warning", "server", s.id, s.name, "configuration drift" + detail, "/servers")
         if s.cooldown_until and naive(s.cooldown_until) > at:
             add("warning", "server", s.id, s.name, "in cooldown after an auth failure or rate limit", "/servers")
         if getattr(s.update_state, "value", s.update_state) == "failed":

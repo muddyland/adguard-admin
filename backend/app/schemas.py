@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 from .validators import (
     validate_cidr,
@@ -158,8 +158,21 @@ class ServerRead(BaseModel):
     agent_state: Optional[dict] = None
     lb_state: Optional[dict] = None
     created_at: datetime
+    # Internal bookkeeping (see app.sync.ManagedState); only the part an
+    # operator acts on is exposed, below.
+    managed_state: Optional[dict] = Field(default=None, exclude=True)
 
     model_config = ConfigDict(from_attributes=True)
+
+    @computed_field
+    @property
+    def unmanaged_rewrites(self) -> list[str]:
+        """Rewrites on the server that this app neither wants nor added ("domain -> answer").
+
+        Prune would remove them. Listed so a server adopted with leftovers, or
+        one edited by hand, can be cleaned up deliberately instead of silently.
+        """
+        return list((self.managed_state or {}).get("unmanaged_rewrites") or [])
 
 
 class ServerCreate(BaseModel):
@@ -169,7 +182,8 @@ class ServerCreate(BaseModel):
     password: Optional[str] = None
     zone_id: Optional[int] = None
     enabled: bool = True
-    prune: bool = False
+    # None means "use DEFAULT_PRUNE".
+    prune: Optional[bool] = None
     manage_upstreams: bool = False
     manage_filtering: bool = False
     # None means "use AUTO_UPDATE_DEFAULT".
@@ -423,7 +437,8 @@ class ProvisionRequest(BaseModel):
     expose_web_ui: bool = False
     vrrp_priority: int = 100
     lb_mode: LbMode = LbMode.dnsdist
-    prune: bool = False
+    # None means "use DEFAULT_PRUNE".
+    prune: Optional[bool] = None
     # Keep AdGuard Home up to date on the new box. For a Docker install the
     # script also installs the on-box updater; a bare-metal box is upgraded by
     # this app over the control API. None means "use AUTO_UPDATE_DEFAULT".
@@ -593,6 +608,8 @@ class SyncResultRead(BaseModel):
     upstreams_changed: bool = False
     filtering_changed: bool = False
     error: Optional[str]
+    # Individual changes the server refused; the rest of the pass still applied.
+    errors: list[str] = []
     version: Optional[str]
 
 

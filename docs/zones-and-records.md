@@ -38,14 +38,17 @@ Each record has:
 
 ### How records reach your servers
 
-When you add, edit, disable, or delete a record, the change is applied on the next
-[reconciliation](concepts.md#reconciliation) cycle (default 60s). To apply immediately,
-use **Sync now**.
+When you add, edit, disable, or delete a record, the change is pushed to the servers
+in scope about a second after you save, in the background. A notice in the
+bottom-right corner shows the push and whether every server accepted it. See
+[reconciliation](concepts.md#reconciliation).
 
 - **Adding/enabling** a record pushes it to every server in scope.
-- **Disabling/deleting** a record removes it from servers in scope **only if those
-  servers have [prune](concepts.md#prune) enabled.** With prune off, the app stops
-  managing the record but leaves the existing rewrite in place on the server.
+- **Editing** a record's answer adds the new rewrite, then removes the old one.
+- **Disabling/deleting** a record removes the rewrite the app added from every server in
+  scope. Rewrites made by hand on a server are left alone unless that server is set to
+  [mirror](concepts.md#prune).
+- **Moving** a record to other zones takes it off the servers it no longer applies to.
 
 ### Managed vs. imported records
 

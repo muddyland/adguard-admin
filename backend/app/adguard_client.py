@@ -60,6 +60,34 @@ def describe_transport_error(exc: Exception, timeout: float | None = None) -> st
     return f"{hint} ({detail})" if detail else hint
 
 
+_DETAIL_MAX = 160
+
+
+def _error_detail(resp: httpx.Response) -> str:
+    """AdGuard's own reason for refusing a request, shortened for the UI.
+
+    AdGuard answers a bad request with a one-line plain-text reason ("upstream
+    is invalid", "rewrite already exists"); without it the operator only sees
+    "HTTP 400" and has to go and read the server's log. Auth failures and HTML
+    error pages (a reverse proxy in front of the box) carry nothing useful, so
+    they are left out, and control characters are stripped so a hostile server
+    cannot smuggle terminal escapes into our logs.
+    """
+    if resp.status_code in (401, 403):
+        return ""
+    try:
+        text = resp.text or ""
+    except Exception:
+        return ""
+    if "<html" in text[:200].lower():
+        return ""
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = " ".join(text.split())
+    if len(text) > _DETAIL_MAX:
+        text = text[: _DETAIL_MAX - 1] + "…"
+    return text
+
+
 def _retry_after(resp: httpx.Response) -> int | None:
     ra = resp.headers.get("retry-after")
     if ra:
@@ -114,8 +142,9 @@ class AdGuardClient:
             return resp
         except httpx.HTTPStatusError as exc:
             r = exc.response
+            detail = _error_detail(r)
             raise AdGuardError(
-                f"{method} {path} -> HTTP {r.status_code}",
+                f"{method} {path} -> HTTP {r.status_code}" + (f": {detail}" if detail else ""),
                 status_code=r.status_code,
                 retry_after=_retry_after(r),
             ) from exc
