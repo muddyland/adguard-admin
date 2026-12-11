@@ -138,6 +138,12 @@ class Zone(SQLModel, table=True):
     vrrp_router_id: Optional[int] = None
     # VRRP authentication password (up to 8 chars), generated, Fernet-encrypted.
     vrrp_auth_enc: Optional[str] = None
+    # Optional IPv6 VIP (CIDR, e.g. fd00::53/64) alongside the IPv4 one, held
+    # by its own VRRPv3 instance so each family fails over on its own.
+    vip6: Optional[str] = None
+    # Router id of that instance (1-255); defaults to the IPv4 one, which is
+    # fine because VRRP router ids are per address family.
+    vrrp_router_id6: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow)
 
     servers: list["Server"] = Relationship(back_populates="zone")
@@ -387,6 +393,9 @@ class Agent(SQLModel, table=True):
     name: str = Field(index=True)
     url: str                                   # https://10.0.0.11:8443
     address: str                               # the SAN the cert was issued for
+    # The host's IPv6 address for a zone's IPv6 VIP (VRRP and IPVS). Empty
+    # means "pick from what the agent reports" (see hosts.agent_ipv6).
+    address6: Optional[str] = None
     port: int = 8443
     zone_id: Optional[int] = Field(default=None, foreign_key="zone.id", index=True)
     hostname: Optional[str] = None

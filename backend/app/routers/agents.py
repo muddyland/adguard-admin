@@ -17,7 +17,14 @@ from ..agent_client import SERVICES, AgentClient, AgentError
 from ..config import settings
 from ..deps import CurrentUser, RequireAdmin, RequireEditor, SessionDep
 from .. import agent_bin
-from ..hosts import reconcile_agent, release_references, update_agent_now
+from ..hosts import (
+    agent_ipv6,
+    reconcile_agent,
+    release_references,
+    reported_ipv6,
+    update_agent_now,
+    zone_vip6_address,
+)
 from ..models import Agent, LbMode, LoadBalancer, Server, SyncStatus, Zone
 from ..pki import cert_not_after, get_pki, sign_agent_csr
 from ..schemas import AgentLogs, AgentRead, AgentServiceResult, AgentUpdate
@@ -43,6 +50,9 @@ def to_read(session, agent: Agent) -> AgentRead:
     if any(lb.mode == LbMode.ipvs for lb in lbs):
         roles.append("keepalived")
     item = AgentRead.model_validate(agent, from_attributes=True)
+    item.ipv6_addresses = reported_ipv6(agent)
+    zone = session.get(Zone, agent.zone_id) if agent.zone_id is not None else None
+    item.ipv6_address = agent_ipv6(agent, zone) if zone_vip6_address(zone) or agent.address6 else None
     item.roles = roles
     item.server_ids = server_ids
     item.load_balancer_ids = lb_ids
@@ -107,6 +117,8 @@ def update_agent(agent_id: int, payload: AgentUpdate, _: RequireEditor, session:
     data = payload.model_dump(exclude_unset=True)
     if "zone_id" in data and data["zone_id"] is not None and not session.get(Zone, data["zone_id"]):
         raise HTTPException(status_code=400, detail="zone_id does not exist")
+    if "address6" in data:
+        data["address6"] = data["address6"] or None
     for key, value in data.items():
         setattr(agent, key, value)
     session.add(agent)

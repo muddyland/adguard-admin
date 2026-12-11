@@ -97,7 +97,9 @@ backend stays in the table at weight 0, which is what the page shows as
 
 **Set per zone (Zones page):** the **VIP** in CIDR form (`10.0.0.53/24`) and,
 optionally, the **VRRP router id** (1-255). Removing the VIP tells every
-balancer in the zone to stand down keepalived.
+balancer in the zone to stand down keepalived. Optionally an **IPv6 VIP**
+(`fd00::53/64`) with its own router id next to it; see
+[IPv6](#ipv6-dual-stack-zones) below.
 
 **Set per balancer (Load balancers page):**
 
@@ -118,6 +120,45 @@ balancer in the zone to stand down keepalived.
 which takes a backend out of rotation immediately without changing the config
 (dnsdist marks it administratively down; undrain returns it to health-checked
 state). Drains survive a dnsdist restart.
+
+## IPv6 (dual-stack zones)
+
+A zone can have an **IPv6 VIP alongside its IPv4 VIP** (not instead of it).
+Both modes support it.
+
+- **Its own VRRP instance.** The IPv6 VIP is held by a second keepalived
+  instance (VRRPv3, which IPv6 requires) with its own **router id**, set on
+  the Zones page or defaulting to the IPv4 one (VRRP router ids are per
+  address family, so the same number does not clash). VRRPv3 has no
+  password; like the IPv4 instance it talks unicast to the other balancers.
+- **Fails over on its own.** In dnsdist mode each instance has its own DNS
+  check: IPv4 probes `127.0.0.1:53`, IPv6 probes `[::1]:53`. A host whose
+  resolver stops answering over IPv6 gives up only the IPv6 VIP and keeps
+  the IPv4 one. A dead host loses both.
+- **Each host's IPv6 address** (its VRRP source, the address its peers send
+  to, and in IPVS mode its address behind the VIP) is picked from the
+  addresses the agent reports: the lowest stable address inside the VIP's
+  prefix. Set it by hand under **Hosts → IPv6 address** when a host has
+  several or reports none (agents older than this feature report nothing
+  until they update). A balancer without one keeps its IPv4 VIP and shows
+  an error that names the IPv6 VIP.
+- **dnsdist mode**: if none of the balancer's listen addresses is IPv6, the
+  agent is told to listen on `[::]:53` as well. The default **ACL** covers
+  loopback, ULA and link-local IPv6; add your global prefix if clients use
+  global addresses.
+- **IPVS mode**: every virtual service is repeated for the IPv6 VIP, with
+  each server's IPv6 address as the real server, health-checked over IPv6.
+  The Load balancers page shows a separate **v6** state per backend, and a
+  drain covers both families. Every backend holds the IPv6 VIP on loopback
+  as a `/128`; no ARP-style sysctls are needed, because Linux only answers
+  neighbour solicitations for addresses on the interface they arrive on. A
+  server added by URL in an IPVS zone is behind the IPv4 VIP only; to put it
+  behind the IPv6 VIP too, add the VIP by hand
+  (`ip -6 addr add fd00::53/128 dev lo nodad`).
+- The two VIPs normally live on the same host (same priorities). If they
+  ever part ways in IPVS mode, the IPv6 owner answers IPv6 queries with its
+  own AdGuard until they meet again, because the IPVS sync daemon and its
+  standby switch follow the IPv4 instance.
 
 ## What the page shows
 
@@ -165,7 +206,8 @@ everyone.
   co-located AdGuard to loopback:5335 automatically). An IPVS director needs
   the `ip_vs` kernel module (loaded by the agent; present in stock Debian,
   Ubuntu and Fedora kernels). Any VIP needs **VRRP (IP protocol 112)** between
-  the zone's hosts, sent as unicast to the other balancers' addresses.
+  the zone's hosts, sent as unicast to the other balancers' addresses; an
+  IPv6 VIP needs it over IPv6 as well.
 - In IPVS mode the director and every backend must share a Layer 2 segment;
   clients may be anywhere routed to the VIP.
 - **Containers (Proxmox LXC and similar).** A container cannot load kernel

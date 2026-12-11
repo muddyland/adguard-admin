@@ -17,6 +17,7 @@ from sqlalchemy import event, inspect
 from sqlalchemy.orm import Session
 
 from .models import (
+    Agent,
     BlockedService,
     ConfigScope,
     DNSRecord,
@@ -121,6 +122,9 @@ def _collect(session: Session) -> PushRequest:
             if is_new_or_gone or session.is_modified(obj):
                 # VIP / VRRP settings live on the hosts and balancers.
                 req.hosts = True
+        elif isinstance(obj, Agent) and obj in dirty and _changed(obj, ("address6",)):
+            # The host's IPv6 address is in its own and its peers' VRRP config.
+            req.hosts = True
     return req
 
 

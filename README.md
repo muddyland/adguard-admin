@@ -33,7 +33,8 @@ server comes back online.
   them converged; AdGuard's API never has to be exposed on the LAN.
 - **Load balancing** — a **dnsdist** balancer per zone in front of the zone's AdGuard
   servers, with health checks, per-backend stats and drains, and an optional **virtual
-  IP** per zone floated with keepalived so the balancer itself is redundant.
+  IP** per zone floated with keepalived so the balancer itself is redundant. Zones can
+  be dual-stack: an IPv6 VIP next to the IPv4 one, failing over on its own.
 - **Automatic updates** — keep the AdGuard Home **installations** current, not just
   their config: bare-metal boxes are upgraded over AdGuard's own control API on a
   schedule (with an optional maintenance window), and Docker hosts get a one-line

@@ -12,6 +12,9 @@ Each zone has:
 - **Slug** — short identifier shown as a colored badge across the app (auto-derived from
   the name if you leave it blank).
 - **Description** — free text to remind future-you what the zone is for.
+- **Virtual IP** (optional) — one address for the whole zone, floated between its load
+  balancers, plus an optional **IPv6 virtual IP** next to it. Each has its own VRRP router
+  id. See [Load balancing](load-balancing.md#ipv6-dual-stack-zones).
 
 The list shows how many **servers** and **records** each zone contains. Deleting a zone
 is blocked while servers still reference it — move or remove those servers first.

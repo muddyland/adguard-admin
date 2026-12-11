@@ -20,6 +20,7 @@ network I/O with no connection checked out, then writes back in another.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import urllib.parse
 from dataclasses import dataclass, field
@@ -134,6 +135,68 @@ def zone_vip_address(zone: Zone | None) -> str | None:
     return zone.vip.split("/", 1)[0]
 
 
+def zone_vip6_address(zone: Zone | None) -> str | None:
+    """The IPv6 VIP without its prefix, canonical (fd00::53 from fd00:0::53/64).
+
+    Only together with an IPv4 VIP: the IPv6 one rides alongside it.
+    """
+    if zone is None or not zone.vip6 or not zone.vip:
+        return None
+    try:
+        return str(ipaddress.ip_interface(zone.vip6).ip)
+    except ValueError:
+        return None
+
+
+def reported_ipv6(agent: Agent) -> list[str]:
+    """The stable global IPv6 addresses the agent reports (newer agents only)."""
+    info = agent.info if isinstance(agent.info, dict) else {}
+    out = []
+    for a in info.get("ipv6_addresses") or []:
+        if not isinstance(a, dict):
+            continue
+        try:
+            ip = ipaddress.IPv6Address(str(a.get("address") or ""))
+        except ValueError:
+            continue
+        if not (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified):
+            out.append(str(ip))
+    return out
+
+
+def agent_ipv6(agent: Agent, zone: Zone | None) -> str | None:
+    """The IPv6 address a host uses for its zone's IPv6 VIP (VRRP source,
+    peer address, IPVS real server).
+
+    In order: the address set on the Hosts page; the agent's own address when
+    it was enrolled over IPv6; else the lowest address the agent reports
+    inside the VIP's prefix. The VIP has to be in a subnet the hosts share
+    (it is floated on that segment), so an address in that prefix is the
+    right one even on a host with several; the VIP itself is never picked,
+    and nothing outside the prefix is guessed at.
+    """
+    if agent.address6:
+        return agent.address6
+    try:
+        own = ipaddress.ip_address(agent.address)
+        if own.version == 6:
+            return str(own)
+    except ValueError:
+        pass
+    if zone is None or not zone.vip6:
+        return None
+    try:
+        vip = ipaddress.ip_interface(zone.vip6)
+    except ValueError:
+        return None
+    inside = sorted(
+        (ipaddress.IPv6Address(a) for a in reported_ipv6(agent)
+         if ipaddress.IPv6Address(a) in vip.network and ipaddress.IPv6Address(a) != vip.ip),
+        key=int,
+    )
+    return str(inside[0]) if inside else None
+
+
 def adguard_spec(server: Server, *, colocated: bool, password: str | None, ipvs: bool = False) -> dict:
     """The AdGuard role spec for a server that lives on an agent.
 
@@ -178,10 +241,17 @@ class BackendTarget:
     enabled: bool = True
     weight: int = 1
     order: int = 1
+    # IPVS mode with an IPv6 VIP: the server's IPv6 address, if it has one.
+    address6: str | None = None
 
 
 def ipvs_backend_spec(zone: Zone | None, *, enabled: bool) -> dict:
-    return {"enabled": bool(enabled and zone_vip_address(zone)), "vip": zone_vip_address(zone) or ""}
+    spec = {"enabled": bool(enabled and zone_vip_address(zone)), "vip": zone_vip_address(zone) or ""}
+    vip6 = zone_vip6_address(zone)
+    if vip6:
+        # Only when set, so a zone without one keeps its spec hash.
+        spec["vip6"] = vip6
+    return spec
 
 
 def desired_backends(session: Session, lb: LoadBalancer) -> list[BackendTarget]:
@@ -196,6 +266,8 @@ def desired_backends(session: Session, lb: LoadBalancer) -> list[BackendTarget]:
     if lb.zone_id is None:
         return []
     ipvs = lb.mode == LbMode.ipvs
+    zone = session.get(Zone, lb.zone_id)
+    dual = ipvs and zone_vip6_address(zone) is not None
     overrides = {
         o.server_id: o
         for o in session.exec(
@@ -208,10 +280,13 @@ def desired_backends(session: Session, lb: LoadBalancer) -> list[BackendTarget]:
     ).all()
     out: list[BackendTarget] = []
     for s in servers:
+        address6 = None
         if s.agent_id is not None:
             agent = session.get(Agent, s.agent_id)
             if agent is None:
                 continue
+            if dual:
+                address6 = agent_ipv6(agent, zone)
             if ipvs:
                 address, port = agent.address, 53
             elif s.agent_id == lb.agent_id:
@@ -224,6 +299,8 @@ def desired_backends(session: Session, lb: LoadBalancer) -> list[BackendTarget]:
                     else int(s.dns_port or 53)
                 )
         else:
+            # Added by URL: no agent to ask for an IPv6 address, so such a
+            # server is behind the IPv4 VIP only.
             address = host_of_url(s.url) or ""
             port = 53 if ipvs else int(s.dns_port or 53)
         if not address:
@@ -231,7 +308,7 @@ def desired_backends(session: Session, lb: LoadBalancer) -> list[BackendTarget]:
         o = overrides.get(s.id)
         out.append(BackendTarget(
             server_id=s.id, server_name=s.name, name=backend_name_for(s.name, s.id),
-            address=address, port=port,
+            address=address, port=port, address6=address6,
             enabled=o.enabled if o else True,
             weight=o.weight if o else 1,
             order=o.order if o else 1,
@@ -239,12 +316,21 @@ def desired_backends(session: Session, lb: LoadBalancer) -> list[BackendTarget]:
     return out
 
 
-def dnsdist_spec(lb: LoadBalancer, backends: list[BackendTarget]) -> dict:
+def dnsdist_listen(lb: LoadBalancer, zone: Zone | None = None) -> list[str]:
+    """The balancer's listen addresses, plus [::]:53 when the zone has an IPv6
+    VIP and none of them is IPv6 (dnsdist would not answer on the VIP)."""
+    listen = list(lb.listen_addresses or ["0.0.0.0:53"])
+    if zone_vip6_address(zone) and not any(a.startswith("[") for a in listen):
+        listen.append("[::]:53")
+    return listen
+
+
+def dnsdist_spec(lb: LoadBalancer, backends: list[BackendTarget], zone: Zone | None = None) -> dict:
     return {
         "enabled": bool(lb.enabled),
         "install_method": (lb.install_method or InstallMethod.docker).value,
         "image": lb.image or settings.dnsdist_image,
-        "listen": list(lb.listen_addresses or ["0.0.0.0:53"]),
+        "listen": dnsdist_listen(lb, zone),
         "policy": (lb.policy or LbPolicy.leastOutstanding).value,
         "ecs": bool(lb.ecs),
         "cache": {"enabled": bool(lb.cache_enabled), "max_entries": int(lb.cache_max_entries or 100000)},
@@ -270,6 +356,10 @@ def ensure_zone_vrrp(session: Session, zone: Zone) -> None:
     if zone.vrrp_router_id is None:
         zone.vrrp_router_id = 50 + (zone.id % 200)
         changed = True
+    if zone.vip6 and zone.vrrp_router_id6 is None:
+        # Router ids are per address family, so the IPv4 one is free for IPv6.
+        zone.vrrp_router_id6 = zone.vrrp_router_id
+        changed = True
     if not zone.vrrp_auth_enc:
         zone.vrrp_auth_enc = encrypt_secret(generate_token(6)[:8])
         changed = True
@@ -281,7 +371,14 @@ def ensure_zone_vrrp(session: Session, zone: Zone) -> None:
 def keepalived_spec(
     lb: LoadBalancer, zone: Zone, agent: Agent, peers: list[str],
     backends: list[BackendTarget] | None = None,
+    *, src6: str | None = None, peers6: list[str] | None = None,
 ) -> dict | None:
+    """The keepalived role spec, or None when the zone has no VIP.
+
+    With an IPv6 VIP and `src6` (this host's IPv6 address) a `v6` block adds
+    a second VRRP instance; without `src6` the IPv6 VIP is left out and the
+    caller reports why.
+    """
     if not zone.vip:
         return None
     ipvs = lb.mode == LbMode.ipvs
@@ -298,23 +395,39 @@ def keepalived_spec(
         # health-checked as such; tracking it from VRRP would be double counting.
         "check_dns": "" if ipvs else "127.0.0.1:53",
     }
+    vip6 = zone_vip6_address(zone) if src6 else None
+    if vip6:
+        spec["v6"] = {
+            "vip": str(ipaddress.ip_interface(zone.vip6 or "")),
+            "router_id": int(zone.vrrp_router_id6 or zone.vrrp_router_id or 53),
+            "peers": sorted({p for p in (peers6 or []) if p and p != src6}),
+            "src_ip": src6,
+            # Its own DNS check over IPv6, so a host whose resolver stops
+            # answering on IPv6 gives up that VIP and keeps the IPv4 one.
+            "check_dns": "" if ipvs else "[::1]:53",
+        }
     if ipvs:
+        def _backend(b: BackendTarget) -> dict:
+            row = {"name": b.name, "address": b.address, "port": int(b.port), "weight": int(b.weight)}
+            if vip6 and b.address6:
+                row["address6"] = b.address6
+            return row
+
         spec["ipvs"] = {
             "enabled": bool(lb.enabled),
             "vip": zone_vip_address(zone) or "",
             "ports": [53],
             "protocols": ["udp", "tcp"],
             "algo": (lb.ipvs_algo or IpvsAlgo.wlc).value,
-            "backends": [
-                {"name": b.name, "address": b.address, "port": int(b.port), "weight": int(b.weight)}
-                for b in (backends or []) if b.enabled
-            ],
+            "backends": [_backend(b) for b in (backends or []) if b.enabled],
             "check": {
                 "interval_s": int(lb.hc_interval_s or 2),
                 "timeout_s": 2,
                 "retry": int(lb.hc_max_failures or 2),
             },
         }
+        if vip6:
+            spec["ipvs"]["vip6"] = vip6
     return spec
 
 
@@ -614,6 +727,9 @@ class LbPlan:
     dnsdist: dict | None
     keepalived: dict | None
     backends: list[BackendTarget]
+    # A problem with the desired state itself (e.g. no IPv6 address for this
+    # host): the rest is still pushed, and the balancer shows this as an error.
+    problem: str | None = None
 
 
 @dataclass
@@ -639,11 +755,15 @@ def _lb_plan(session: Session, lb_id: int) -> LbPlan | None:
         return None
     backends = desired_backends(session, lb)
     ka = None
+    zone = None
+    problem = None
     if lb.zone_id is not None:
         zone = session.get(Zone, lb.zone_id)
         if zone is not None and zone.vip:
             ensure_zone_vrrp(session, zone)
-            peers = []
+            dual = zone_vip6_address(zone) is not None
+            src6 = agent_ipv6(agent, zone) if dual else None
+            peers, peers6 = [], []
             for other in session.exec(
                 select(LoadBalancer).where(
                     LoadBalancer.zone_id == zone.id, LoadBalancer.enabled == True,  # noqa: E712
@@ -653,13 +773,22 @@ def _lb_plan(session: Session, lb_id: int) -> LbPlan | None:
                 other_agent = session.get(Agent, other.agent_id)
                 if other_agent is not None:
                     peers.append(other_agent.address)
-            ka = keepalived_spec(lb, zone, agent, peers, backends)
+                    if dual:
+                        # A peer without one is reported on its own balancer.
+                        if p6 := agent_ipv6(other_agent, zone):
+                            peers6.append(p6)
+            if dual and src6 is None:
+                problem = (
+                    f"IPv6 VIP {zone.vip6} not configured on this host: it reports no IPv6 address "
+                    f"in that prefix. Set the host's IPv6 address on the Hosts page."
+                )
+            ka = keepalived_spec(lb, zone, agent, peers, backends, src6=src6, peers6=peers6)
     ipvs = lb.mode == LbMode.ipvs
     return LbPlan(
         lb_id=lb.id, name=lb.name, agent_url=agent.url, agent_name=agent.name,
         enabled=lb.enabled, mode=lb.mode,
-        dnsdist=None if ipvs else dnsdist_spec(lb, backends),
-        keepalived=ka, backends=backends,
+        dnsdist=None if ipvs else dnsdist_spec(lb, backends, zone),
+        keepalived=ka, backends=backends, problem=problem,
     )
 
 
@@ -720,6 +849,9 @@ async def _run_lb_plan(plan: LbPlan) -> LbOutcome:
                 outcome.error = f"dnsdist role: {(outcome.state or {}).get('message') or 'error'}"
             else:
                 outcome.status = SyncStatus.online
+        if plan.problem and outcome.status == SyncStatus.online:
+            outcome.status = SyncStatus.error
+            outcome.error = plan.problem
     except AgentError as exc:
         outcome.status = SyncStatus.error if exc.status_code else SyncStatus.offline
         outcome.error = str(exc)
@@ -748,6 +880,7 @@ def live_backends(dnsdist_state: dict | None, keepalived_state: dict | None) -> 
             continue
         rows.append({
             "name": b.get("name"), "address": b.get("address"), "state": b.get("state"),
+            "address6": b.get("address6"), "state6": b.get("state6"),
             "drained": bool(b.get("drained")), "qps": b.get("in_pps"), "queries": b.get("in_pkts"),
             "conns": b.get("conns"), "active_conns": b.get("active_conns"),
             "inactive_conns": b.get("inactive_conns"), "weight": b.get("weight"),
@@ -783,6 +916,7 @@ def _record_lb(outcome: LbOutcome) -> None:
             view = {
                 "id": lb.id, "name": lb.name, "mode": lb.mode.value,
                 "state": (entry or {}).get("state") if entry else None,
+                "state6": (entry or {}).get("state6") if entry else None,
                 "drained": bool((entry or {}).get("drained")) if entry else False,
                 "qps": (entry or {}).get("qps") if entry else None,
                 "enabled": target.enabled,

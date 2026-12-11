@@ -63,9 +63,10 @@ def to_read(session, lb: LoadBalancer) -> LoadBalancerRead:
         entry = live.get(t.name)
         backends.append(LbBackendRead(
             server_id=t.server_id, server_name=t.server_name, address=t.address, port=t.port,
+            address6=t.address6,
             enabled=t.enabled, weight=t.weight, order=t.order,
             live=LbBackendLive(
-                state=entry.get("state"), drained=bool(entry.get("drained")),
+                state=entry.get("state"), state6=entry.get("state6"), drained=bool(entry.get("drained")),
                 qps=_num(entry.get("qps")), queries=_num(entry.get("queries")),
                 latency_ms=_num(entry.get("latency_ms")), outstanding=_num(entry.get("outstanding")),
                 drop_rate=_num(entry.get("drop_rate")),
@@ -76,6 +77,7 @@ def to_read(session, lb: LoadBalancer) -> LoadBalancerRead:
     zone = session.get(Zone, lb.zone_id) if lb.zone_id is not None else None
     data = {c: getattr(lb, c) for c in LoadBalancer.model_fields}
     data["vip"] = zone.vip if zone else None
+    data["vip6"] = zone.vip6 if zone and zone.vip else None
     data["backends"] = backends
     return LoadBalancerRead(**data)
 

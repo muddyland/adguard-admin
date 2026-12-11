@@ -50,10 +50,13 @@ func parseListing(text, kind string, into map[string]*ipvsService) []string {
 			continue
 		}
 		if isProtoLine(fields) {
-			key := fields[0] + " " + fields[1]
+			// Canonical spelling, so the three listings (and an IPv6
+			// address however it is printed) land on one service.
+			addr := canonicalAddr(fields[1])
+			key := fields[0] + " " + addr
 			svc, ok := into[key]
 			if !ok {
-				svc = &ipvsService{Proto: fields[0], Addr: fields[1], Dests: map[string]*ipvsDest{}}
+				svc = &ipvsService{Proto: fields[0], Addr: addr, Dests: map[string]*ipvsDest{}}
 				into[key] = svc
 			}
 			order = append(order, key)
@@ -67,6 +70,7 @@ func parseListing(text, kind string, into map[string]*ipvsService) []string {
 		if addr == "RemoteAddress:Port" {
 			continue
 		}
+		addr = canonicalAddr(addr)
 		d, ok := cur.Dests[addr]
 		if !ok {
 			d = &ipvsDest{Addr: addr}

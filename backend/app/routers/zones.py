@@ -16,6 +16,14 @@ def slugify(value: str) -> str:
     return re.sub(r"-+", "-", value).strip("-") or "zone"
 
 
+def _check_vips(vip: str | None, vip6: str | None) -> None:
+    if vip6 and not vip:
+        raise HTTPException(
+            status_code=400,
+            detail="An IPv6 VIP is added alongside an IPv4 VIP; set the IPv4 VIP first",
+        )
+
+
 def _zone_member_count(session, model, zone_id: int) -> int:
     # zone_ids is a JSON list, so count membership in Python.
     return sum(1 for row in session.exec(select(model)).all() if zone_id in (row.zone_ids or []))
@@ -32,6 +40,7 @@ def _to_read(session, zone: Zone) -> ZoneRead:
     return ZoneRead(
         id=zone.id, name=zone.name, slug=zone.slug, description=zone.description,
         vip=zone.vip, vrrp_router_id=zone.vrrp_router_id,
+        vip6=zone.vip6, vrrp_router_id6=zone.vrrp_router_id6,
         created_at=zone.created_at, server_count=server_count, record_count=record_count,
         load_balancer_count=lb_count,
     )
@@ -47,9 +56,11 @@ def create_zone(payload: ZoneCreate, _: RequireEditor, session: SessionDep):
     slug = slugify(payload.slug or payload.name)
     if session.exec(select(Zone).where((Zone.name == payload.name) | (Zone.slug == slug))).first():
         raise HTTPException(status_code=409, detail="Zone name or slug already exists")
+    _check_vips(payload.vip, payload.vip6)
     zone = Zone(
         name=payload.name, slug=slug, description=payload.description,
         vip=payload.vip, vrrp_router_id=payload.vrrp_router_id,
+        vip6=payload.vip6, vrrp_router_id6=payload.vrrp_router_id6,
     )
     session.add(zone)
     session.commit()
@@ -67,6 +78,7 @@ def update_zone(zone_id: int, payload: ZoneUpdate, _: RequireEditor, session: Se
     data = payload.model_dump(exclude_unset=True)
     if "slug" in data and data["slug"]:
         data["slug"] = slugify(data["slug"])
+    _check_vips(data.get("vip", zone.vip), data.get("vip6", zone.vip6))
     for key, value in data.items():
         setattr(zone, key, value)
     session.add(zone)

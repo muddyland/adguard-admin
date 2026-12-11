@@ -9,21 +9,23 @@ const auth = useAuth()
 const zones = ref([])
 const showModal = ref(false)
 const editing = ref(null)
-const form = ref({ name: '', slug: '', description: '', vip: '', vrrp_router_id: null })
+const blank = () => ({ name: '', slug: '', description: '', vip: '', vrrp_router_id: null, vip6: '', vrrp_router_id6: null })
+const form = ref(blank())
 const error = ref('')
 
 async function load() { zones.value = (await api.get('/zones')).data }
 
 function openCreate() {
   editing.value = null
-  form.value = { name: '', slug: '', description: '', vip: '', vrrp_router_id: null }
+  form.value = blank()
   error.value = ''
   showModal.value = true
 }
 function openEdit(z) {
   editing.value = z
   form.value = { name: z.name, slug: z.slug, description: z.description || '',
-                 vip: z.vip || '', vrrp_router_id: z.vrrp_router_id ?? null }
+                 vip: z.vip || '', vrrp_router_id: z.vrrp_router_id ?? null,
+                 vip6: z.vip6 || '', vrrp_router_id6: z.vrrp_router_id6 ?? null }
   error.value = ''
   showModal.value = true
 }
@@ -33,7 +35,10 @@ async function save() {
   const payload = { ...form.value }
   // An empty VIP means "no virtual IP for this zone"; send null so the backend clears it.
   payload.vip = (payload.vip || '').trim() || null
-  if (payload.vrrp_router_id === '' || payload.vrrp_router_id == null) delete payload.vrrp_router_id
+  payload.vip6 = (payload.vip6 || '').trim() || null
+  for (const k of ['vrrp_router_id', 'vrrp_router_id6']) {
+    if (payload[k] === '' || payload[k] == null) delete payload[k]
+  }
   try {
     if (editing.value) await api.patch(`/zones/${editing.value.id}`, payload)
     else await api.post('/zones', payload)
@@ -68,6 +73,7 @@ onMounted(load)
             <td>
               <span v-if="z.vip" class="mono">{{ z.vip }}</span>
               <span v-else class="muted">—</span>
+              <div v-if="z.vip6" class="mono">{{ z.vip6 }}</div>
               <div v-if="z.vip && !z.load_balancer_count" class="hint" style="color:var(--amber)">no balancer in this zone yet</div>
             </td>
             <td>{{ z.server_count }}</td>
@@ -110,10 +116,25 @@ onMounted(load)
         <input v-model.number="form.vrrp_router_id" type="number" min="1" max="255" placeholder="auto" />
       </div>
     </div>
+    <div class="form-grid">
+      <div class="form-row">
+        <label>IPv6 virtual IP (CIDR)</label>
+        <input v-model="form.vip6" placeholder="fd00::53/64" :disabled="!(form.vip || '').trim()" />
+      </div>
+      <div class="form-row">
+        <label>IPv6 VRRP router id</label>
+        <input v-model.number="form.vrrp_router_id6" type="number" min="1" max="255" placeholder="same as IPv4" :disabled="!(form.vip || '').trim()" />
+      </div>
+    </div>
     <div class="hint">
       One address clients use for the whole zone. It floats between the zone's load balancers with
       VRRP, so a VIP needs at least one balancer in this zone (see <router-link to="/load-balancers">Load Balancers</router-link>).
       Leave blank for no VIP. The router id must be unique per LAN segment (1–255); blank picks one.
+    </div>
+    <div class="hint">
+      The optional IPv6 VIP sits alongside the IPv4 one in its own VRRP (v3) instance, so each address family
+      fails over on its own. Each balancer host needs an IPv6 address in the same prefix; the agent reports it,
+      or set it under <router-link to="/hosts">Hosts</router-link>.
     </div>
     <template #footer>
       <button class="btn" @click="showModal = false">Cancel</button>

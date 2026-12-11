@@ -76,6 +76,8 @@ _ADDED_COLUMNS = {
         "vip": "TEXT",
         "vrrp_router_id": "INTEGER",
         "vrrp_auth_enc": "TEXT",
+        "vip6": "TEXT",
+        "vrrp_router_id6": "INTEGER",
     },
     "dnsrecord": {"zone_ids": "TEXT DEFAULT '[]'", "managed": "BOOLEAN DEFAULT 0"},
     "upstream": {"zone_ids": "TEXT DEFAULT '[]'", "kind": "TEXT DEFAULT 'upstream'"},
@@ -99,6 +101,7 @@ _ADDED_COLUMNS = {
     "agent": {
         "update_attempted_at": "TIMESTAMP",
         "update_error": "TEXT",
+        "address6": "TEXT",
     },
 }
 

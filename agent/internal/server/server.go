@@ -112,6 +112,9 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 		"package_manager": s.Host.PackageManager(),
 		"listen":          s.Cfg.Listen, "cert_not_after": notAfter,
 		"roles": rolesOn, "desired_hashes": hashes,
+		// The control plane picks each host's IPv6 VRRP and IPVS address
+		// from these when a zone has an IPv6 VIP.
+		"ipv6_addresses": sysinfo.IPv6Addresses(),
 	})
 }
 

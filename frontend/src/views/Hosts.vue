@@ -29,6 +29,11 @@ const restartTarget = ref(null)
 const restartService = ref('adguard')
 const restarting = ref(false)
 
+// IPv6 address modal
+const v6Target = ref(null)
+const v6Value = ref('')
+const v6Error = ref('')
+
 const SERVICES = ['agent', 'adguard', 'dnsdist', 'keepalived']
 
 const zoneName = (id) => zones.value.find((z) => z.id === id)?.name || 'Unzoned'
@@ -98,6 +103,25 @@ async function refresh(a) {
     error.value = `${a.name}: ${e.response?.data?.detail || 'refresh failed'}`
   } finally {
     busyId.value = null
+  }
+}
+
+function openIpv6(a) {
+  v6Target.value = a
+  v6Value.value = a.address6 || ''
+  v6Error.value = ''
+}
+
+async function saveIpv6() {
+  v6Error.value = ''
+  try {
+    const { data } = await api.patch(`/agents/${v6Target.value.id}`, { address6: v6Value.value.trim() })
+    agents.value = agents.value.map((x) => (x.id === data.id ? data : x))
+    msg.value = `${data.name}: IPv6 address ${data.address6 ? 'set to ' + data.address6 : 'picked automatically'}.`
+    v6Target.value = null
+  } catch (e) {
+    const d = e.response?.data?.detail
+    v6Error.value = Array.isArray(d) ? d.map((x) => x.msg).join('; ') : d || 'Save failed'
   }
 }
 
@@ -223,6 +247,9 @@ onMounted(() => { load(); loadManifest() })
             <td>
               <strong>{{ a.name }}</strong>
               <div class="muted mono">{{ a.address }}:{{ a.port }}<span v-if="a.hostname && a.hostname !== a.name"> · {{ a.hostname }}</span></div>
+              <div v-if="a.ipv6_address" class="muted mono" :title="a.address6 ? 'IPv6 address set on this page' : 'IPv6 address picked from what the agent reports, inside the zone\'s IPv6 VIP prefix'">
+                {{ a.ipv6_address }}<span v-if="!a.address6" style="font-family:inherit"> (auto)</span>
+              </div>
               <div v-if="a.last_error" class="hint" style="color:var(--red)">{{ a.last_error }}</div>
             </td>
             <td><ZoneBadge :id="a.zone_id" :label="zoneName(a.zone_id)" /></td>
@@ -276,6 +303,7 @@ onMounted(() => { load(); loadManifest() })
                 <button class="menu-item" @click="openLogs(a)">View logs</button>
                 <template v-if="auth.isEditor">
                   <button class="menu-item" @click="openRestart(a)">Restart a service</button>
+                  <button class="menu-item" @click="openIpv6(a)">IPv6 address</button>
                   <button class="menu-item" :disabled="busyId === a.id || manifest === false" @click="updateAgent(a)"
                           :title="manifest === false ? 'No agent build on this control plane' : 'Replaces the agent binary and restarts it'">
                     Update agent{{ a.update_available && manifest && manifest.version ? ` to ${manifest.version}` : '' }}
@@ -318,6 +346,30 @@ onMounted(() => { load(); loadManifest() })
     <div v-else class="muted">Loading…</div>
     <template #footer>
       <button class="btn btn-primary" @click="logsTarget = null">Close</button>
+    </template>
+  </Modal>
+
+  <Modal v-if="v6Target" :title="`IPv6 address — ${v6Target.name}`" @close="v6Target = null">
+    <div v-if="v6Error" class="alert alert-error">{{ v6Error }}</div>
+    <div class="form-row">
+      <label>IPv6 address</label>
+      <input v-model="v6Value" class="mono" placeholder="automatic" />
+      <div class="hint">
+        Used for the zone's IPv6 VIP: this host's VRRP source and peer address, and its address behind the VIP in IPVS mode.
+        Leave blank to pick the lowest address the agent reports inside the VIP's prefix.
+      </div>
+    </div>
+    <div v-if="(v6Target.ipv6_addresses || []).length" class="form-row">
+      <label>Reported by the agent</label>
+      <div class="badges">
+        <button v-for="addr in v6Target.ipv6_addresses" :key="addr" class="btn btn-sm mono" @click="v6Value = addr">{{ addr }}</button>
+      </div>
+    </div>
+    <div v-else class="hint">The agent reports no stable global IPv6 address (or is older than this feature; update it from this menu).</div>
+    <div class="hint">In use now: <span class="mono">{{ v6Target.ipv6_address || 'none' }}</span></div>
+    <template #footer>
+      <button class="btn" @click="v6Target = null">Cancel</button>
+      <button class="btn btn-primary" @click="saveIpv6">Save</button>
     </template>
   </Modal>
 

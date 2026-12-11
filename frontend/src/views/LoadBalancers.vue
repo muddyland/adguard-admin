@@ -79,6 +79,8 @@ async function load() {
 function backendsOf(lb) { return lb.backends || [] }
 function upCount(lb) { return backendsOf(lb).filter((b) => b.live?.state === 'up' && !b.live?.drained).length }
 function downCount(lb) { return backendsOf(lb).filter((b) => b.live?.state === 'down').length }
+// Up over IPv4 but failing its IPv6 health check (IPVS with an IPv6 VIP).
+function down6Count(lb) { return backendsOf(lb).filter((b) => b.live?.state !== 'down' && b.live?.state6 === 'down').length }
 function drainedCount(lb) { return backendsOf(lb).filter((b) => b.live?.drained).length }
 function qpsOf(lb) {
   const bs = backendsOf(lb).filter((b) => b.live && b.live.qps != null)
@@ -86,6 +88,9 @@ function qpsOf(lb) {
   return bs.reduce((n, b) => n + Number(b.live.qps || 0), 0)
 }
 function vipOwner(lb) { return !!lb.keepalived_state?.vip_owner }
+function vipOwner6(lb) { return !!lb.keepalived_state?.vip6_owner }
+// null until the host runs the IPv6 VRRP instance (older agent, or no IPv6 address yet).
+function has6State(lb) { return lb.keepalived_state != null && 'vip6_owner' in lb.keepalived_state }
 // In ipvs mode only the VIP owner schedules queries; a standby's counters are
 // history from its last spell as owner. Agents report `director` since the
 // sync-daemon fix; older ones fall back to the VIP ownership flag.
@@ -96,6 +101,10 @@ function ipvsStandby(lb) {
 }
 function ownerOf(zone) {
   const lb = lbs.value.find((l) => l.zone_id === zone.id && vipOwner(l))
+  return lb ? agentName(lb.agent_id) : null
+}
+function ownerOf6(zone) {
+  const lb = lbs.value.find((l) => l.zone_id === zone.id && vipOwner6(l))
   return lb ? agentName(lb.agent_id) : null
 }
 function num(n) { return n == null ? '—' : Number(n).toLocaleString() }
@@ -142,7 +151,7 @@ function ipvsBackends(lb) {
     const f = fresh.find((x) => typeof x.name === 'string' && x.name.endsWith(`-${b.server_id}`))
       || byAddr.get(addrKey(b.address, b.port)) || null
     const l = f
-      ? { state: f.state, drained: f.drained, qps: f.in_pps, queries: f.in_pkts, conns: f.conns,
+      ? { state: f.state, state6: f.state6, drained: f.drained, qps: f.in_pps, queries: f.in_pkts, conns: f.conns,
           active_conns: f.active_conns, inactive_conns: f.inactive_conns, in_bytes: f.in_bytes, cps: f.cps,
           weight: f.weight }
       : (b.live || null)
@@ -454,6 +463,11 @@ onMounted(load)
                 <span class="mono">{{ zoneOf(lb).vip }}</span>
                 <span v-if="vipOwner(lb)" class="badge synced" style="margin-left:6px" title="This host currently holds the virtual IP">owner</span>
                 <span v-else-if="lb.keepalived_state" class="badge offline" style="margin-left:6px">standby</span>
+                <div v-if="zoneOf(lb).vip6">
+                  <span class="mono">{{ zoneOf(lb).vip6 }}</span>
+                  <span v-if="vipOwner6(lb)" class="badge synced" style="margin-left:6px" title="This host currently holds the IPv6 virtual IP">owner</span>
+                  <span v-else-if="has6State(lb)" class="badge offline" style="margin-left:6px">standby</span>
+                </div>
               </template>
               <span v-else class="muted">—</span>
             </td>
@@ -461,6 +475,7 @@ onMounted(load)
               <template v-if="backendsOf(lb).length">
                 <span style="color:var(--green-dark);font-weight:600">{{ upCount(lb) }} up</span>
                 <span v-if="downCount(lb)" style="color:var(--red);font-weight:600"> · {{ downCount(lb) }} down</span>
+                <span v-if="down6Count(lb)" style="color:var(--red);font-weight:600"> · {{ down6Count(lb) }} down on IPv6</span>
                 <span v-if="drainedCount(lb)" class="muted"> · {{ drainedCount(lb) }} drained</span>
                 <div class="hint">of {{ backendsOf(lb).length }}</div>
               </template>
@@ -514,6 +529,9 @@ onMounted(load)
           </span>
         </div>
         <div v-if="liveError" class="alert alert-error" style="margin:12px 16px 0">{{ liveError }}</div>
+        <div v-if="isIpvs(selected) && detailIpvs && detailIpvs.present !== false && detailIpvs.present6 === false && detailKeepalived?.vip6_owner" class="alert alert-error" style="margin:12px 16px 0">
+          <strong>No IPv6 virtual server programmed</strong> although this host holds the IPv6 VIP. Check the keepalived log; the kernel needs IPVS built with IPv6 support.
+        </div>
         <div v-if="isIpvs(selected) && detailIpvs && detailIpvs.present === false" class="alert alert-error" style="margin:12px 16px 0">
           <div><strong>No virtual server programmed.</strong> {{ ipvsHint }}</div>
           <div v-if="detailIpvs.message" class="mono" style="margin-top:6px;font-size:12px;white-space:pre-wrap">{{ detailIpvs.message }}</div>
@@ -528,11 +546,14 @@ onMounted(load)
             <tr v-for="b in detailBackends" :key="b.server_id">
               <td>
                 <span class="badge" :class="liveBadge(b.live).cls">{{ liveBadge(b.live).text }}</span>
+                <span v-if="b.live?.state6" class="badge" :class="b.live.state6 === 'up' ? 'up' : 'down'" style="margin-left:4px" title="Health of this backend behind the IPv6 VIP">v6 {{ b.live.state6 }}</span>
                 <span v-if="!b.enabled" class="badge offline" style="margin-left:4px">excluded</span>
               </td>
               <td>
                 <strong>{{ b.server_name }}</strong>
                 <div class="muted mono">{{ addrKey(b.address, b.port) }}</div>
+                <div v-if="b.address6" class="muted mono">{{ addrKey(b.address6, b.port) }}</div>
+                <div v-else-if="zoneOf(selected)?.vip6" class="hint" title="No IPv6 address known for this server: it is behind the IPv4 VIP only">IPv4 only</div>
               </td>
               <td>
                 <div class="share-cell">
@@ -613,7 +634,7 @@ onMounted(load)
           </div>
           <div v-if="detailKeepalived?.message" class="alert alert-error" style="margin:12px 16px 0">{{ detailKeepalived.message }}</div>
           <div class="kv-grid">
-            <div><div class="k">Virtual servers</div><div class="v">{{ detailIpvs ? (detailIpvs.present === false ? 'none' : num(detailIpvs.services)) : '—' }}</div></div>
+            <div><div class="k">Virtual servers</div><div class="v">{{ detailIpvs ? (detailIpvs.present === false ? 'none' : num(detailIpvs.services)) : '—' }}<template v-if="detailIpvs && detailIpvs.services6 != null"> + {{ detailIpvs.present6 === false ? 'none' : num(detailIpvs.services6) }} IPv6</template></div></div>
             <div><div class="k">VIP owner</div><div class="v">
               <span v-if="detailKeepalived?.vip_owner" class="badge synced">this host</span>
               <span v-else-if="detailKeepalived" class="badge offline">standby</span>
@@ -691,6 +712,16 @@ onMounted(load)
               <span v-else class="muted">no data</span>
             </div></div>
             <div><div class="k">Current owner</div><div class="v">{{ ownerOf(zoneOf(selected)) || '—' }}</div></div>
+            <template v-if="zoneOf(selected).vip6">
+              <div><div class="k">IPv6 address</div><div class="v mono" style="font-weight:500">{{ zoneOf(selected).vip6 }}</div></div>
+              <div><div class="k">This host (IPv6)</div><div class="v">
+                <span v-if="detailKeepalived?.vip6_owner" class="badge synced">owner</span>
+                <span v-else-if="detailKeepalived && 'vip6_owner' in detailKeepalived" class="badge offline">standby</span>
+                <span v-else class="muted" title="The host is not running the IPv6 instance yet; see the balancer's error">not running</span>
+              </div></div>
+              <div><div class="k">Current owner (IPv6)</div><div class="v">{{ ownerOf6(zoneOf(selected)) || '—' }}</div></div>
+              <div><div class="k">Router ids</div><div class="v">{{ zoneOf(selected).vrrp_router_id ?? '—' }} / {{ zoneOf(selected).vrrp_router_id6 ?? '—' }} <span class="muted">(IPv4 / IPv6)</span></div></div>
+            </template>
             <div><div class="k">Priority</div><div class="v">{{ selected.vrrp_priority }}</div></div>
             <div><div class="k">Interface</div><div class="v mono" style="font-weight:500">{{ detailKeepalived?.interface || selected.vip_interface || 'auto' }}</div></div>
             <div><div class="k">keepalived</div><div class="v mono" style="font-weight:500">{{ detailKeepalived?.version || '—' }}</div></div>
@@ -705,14 +736,14 @@ onMounted(load)
           <div class="card-header"><h2>Configuration</h2></div>
           <div v-if="isIpvs(selected)" class="kv-grid">
             <div><div class="k">Mode</div><div class="v">IPVS direct routing</div></div>
-            <div><div class="k">Service</div><div class="v mono" style="font-weight:500">{{ zoneOf(selected)?.vip ? zoneOf(selected).vip.split('/')[0] + ':53 udp+tcp' : 'no VIP on the zone' }}</div></div>
+            <div><div class="k">Service</div><div class="v mono" style="font-weight:500">{{ zoneOf(selected)?.vip ? zoneOf(selected).vip.split('/')[0] + ':53 udp+tcp' : 'no VIP on the zone' }}<template v-if="zoneOf(selected)?.vip && zoneOf(selected)?.vip6"><br>{{ addrKey(zoneOf(selected).vip6.split('/')[0], 53) }} udp+tcp</template></div></div>
             <div><div class="k">Scheduler</div><div class="v">{{ ALGOS.find((a) => a.value === selected.ipvs_algo)?.label.split(' (')[0] || selected.ipvs_algo }}</div></div>
             <div><div class="k">Health check</div><div class="v" style="font-weight:500">DNS probe every {{ selected.hc_interval_s }}s · down after {{ selected.hc_max_failures }} retries</div></div>
             <div><div class="k">Config hash</div><div class="v mono" style="font-weight:500;font-size:12px">{{ (selected.applied_hash || '').slice(0, 12) || '—' }}<span v-if="selected.desired_hash && selected.desired_hash !== selected.applied_hash" class="badge drift" style="margin-left:6px">pending</span></div></div>
           </div>
           <div v-else class="kv-grid">
             <div><div class="k">Mode</div><div class="v">dnsdist proxy</div></div>
-            <div><div class="k">Listen</div><div class="v mono" style="font-weight:500">{{ (selected.listen_addresses || []).join(', ') || '—' }}</div></div>
+            <div><div class="k">Listen</div><div class="v mono" style="font-weight:500">{{ (selected.listen_addresses || []).join(', ') || '—' }}<template v-if="selected.vip6 && !(selected.listen_addresses || []).some((a) => a.startsWith('['))">, [::]:53 <span class="muted" style="font-family:inherit">(added for the IPv6 VIP)</span></template></div></div>
             <div><div class="k">Policy</div><div class="v">{{ POLICIES.find((p) => p.value === selected.policy)?.label.split(' (')[0] || selected.policy }}</div></div>
             <div><div class="k">Health check</div><div class="v" style="font-weight:500">{{ selected.hc_name }} every {{ selected.hc_interval_s }}s · down after {{ selected.hc_max_failures }}, up after {{ selected.hc_rise }}</div></div>
             <div><div class="k">EDNS client subnet</div><div class="v">{{ selected.ecs ? 'on' : 'off' }}</div></div>
@@ -738,7 +769,7 @@ onMounted(load)
         <label>Zone</label>
         <select v-model="form.zone_id">
           <option :value="null">— choose a zone —</option>
-          <option v-for="z in zones" :key="z.id" :value="z.id">{{ z.name }}<template v-if="z.vip"> · VIP {{ z.vip }}</template></option>
+          <option v-for="z in zones" :key="z.id" :value="z.id">{{ z.name }}<template v-if="z.vip"> · VIP {{ z.vip }}</template><template v-if="z.vip && z.vip6"> + {{ z.vip6 }}</template></option>
         </select>
       </div>
       <div class="form-row">
@@ -797,7 +828,7 @@ onMounted(load)
       <div class="form-row">
         <label>Listen addresses</label>
         <textarea v-model="form.listen_text" rows="2" placeholder="0.0.0.0:53"></textarea>
-        <div class="hint">One per line. The VIP is covered by 0.0.0.0.</div>
+        <div class="hint">One per line. The VIP is covered by 0.0.0.0; for a zone with an IPv6 VIP, [::]:53 is added unless an IPv6 address is listed.</div>
       </div>
       <div class="form-row">
         <label>Policy</label>
