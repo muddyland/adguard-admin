@@ -76,6 +76,7 @@ the same sample. All metrics are gauges with the `adguard_admin_` prefix.
 | `agent_cert_expiry_timestamp_seconds` | `host`, `zone` | alert on `… - time() < 30*86400` |
 | `agent_info` | `host`, `zone`, `version`, `arch`, `os` | always 1 |
 | `balancer_up`, `balancer_in_sync`, `balancer_vip_owner`, `balancer_director` | `balancer`, `zone`, `mode`, `host` | balancer state; `director` is 0 on an ipvs standby |
+| `balancer_vip6_owner` | `balancer`, `zone`, `mode`, `host` | the same for the zone's IPv6 VIP (absent when the host runs no IPv6 instance) |
 | `balancer_backends_up`, `balancer_backends_total`, `balancer_queries_per_second`, `balancer_cache_hit_ratio` | `balancer`, `zone`, `mode`, `host` | what the balancer sees |
 | `balancer_backend_up`, `balancer_backend_queries_per_second` | plus `backend` | per backend, as the balancer reports it |
 | `fleet_servers`, `fleet_servers_online`, `fleet_agents_online`, `fleet_last_sync_timestamp_seconds` | | fleet totals |
@@ -91,7 +92,8 @@ The Dashboard's first card lists everything currently wrong, worst first:
 servers offline or in error, configuration drift, cooldowns and failed
 updates; hosts unreachable, certificates expiring within 30 days, failed
 self-updates, disks over 90 percent; balancers offline, drifted, with
-backends down, or a VIP owner with no IPVS virtual server; a zone whose VIP
-nobody holds; and a reconcile loop that has not finished in three intervals.
+backends down (over IPv4 or IPv6), or a VIP owner with no IPVS virtual
+server; a zone whose VIP (or IPv6 VIP) nobody holds; and a reconcile loop
+that has not finished in three intervals.
 An empty list reads "All clear". The same list is available at
 `GET /api/metrics/attention`.

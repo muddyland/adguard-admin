@@ -15,6 +15,7 @@ from .validators import (
     validate_router_id,
     validate_server_url,
     validate_vip,
+    validate_ipv6_address,
 )
 from .models import (
     AgentRole,
@@ -80,6 +81,8 @@ class ZoneRead(BaseModel):
     description: Optional[str]
     vip: Optional[str] = None
     vrrp_router_id: Optional[int] = None
+    vip6: Optional[str] = None
+    vrrp_router_id6: Optional[int] = None
     created_at: datetime
     server_count: int = 0
     record_count: int = 0
@@ -94,16 +97,28 @@ class ZoneCreate(BaseModel):
     description: Optional[str] = None
     vip: Optional[str] = None
     vrrp_router_id: Optional[int] = None
+    vip6: Optional[str] = None
+    vrrp_router_id6: Optional[int] = None
 
     @field_validator("vip")
     @classmethod
     def _check_vip(cls, v: Optional[str]) -> Optional[str]:
-        return validate_vip(v)
+        return validate_vip(v, version=4)
+
+    @field_validator("vip6")
+    @classmethod
+    def _check_vip6(cls, v: Optional[str]) -> Optional[str]:
+        return validate_vip(v, field="vip6", version=6)
 
     @field_validator("vrrp_router_id")
     @classmethod
     def _check_router_id(cls, v: Optional[int]) -> Optional[int]:
         return validate_router_id(v)
+
+    @field_validator("vrrp_router_id6")
+    @classmethod
+    def _check_router_id6(cls, v: Optional[int]) -> Optional[int]:
+        return validate_router_id(v, field="vrrp_router_id6")
 
 
 class ZoneUpdate(BaseModel):
@@ -112,16 +127,28 @@ class ZoneUpdate(BaseModel):
     description: Optional[str] = None
     vip: Optional[str] = None
     vrrp_router_id: Optional[int] = None
+    vip6: Optional[str] = None
+    vrrp_router_id6: Optional[int] = None
 
     @field_validator("vip")
     @classmethod
     def _check_vip(cls, v: Optional[str]) -> Optional[str]:
-        return validate_vip(v)
+        return validate_vip(v, version=4)
+
+    @field_validator("vip6")
+    @classmethod
+    def _check_vip6(cls, v: Optional[str]) -> Optional[str]:
+        return validate_vip(v, field="vip6", version=6)
 
     @field_validator("vrrp_router_id")
     @classmethod
     def _check_router_id(cls, v: Optional[int]) -> Optional[int]:
         return validate_router_id(v)
+
+    @field_validator("vrrp_router_id6")
+    @classmethod
+    def _check_router_id6(cls, v: Optional[int]) -> Optional[int]:
+        return validate_router_id(v, field="vrrp_router_id6")
 
 
 # ---- Servers ----
@@ -621,6 +648,13 @@ class AgentRead(BaseModel):
     url: str
     zone_id: Optional[int]
     address: str
+    # Set on the Hosts page; empty means "pick one" (see ipv6_address).
+    address6: Optional[str] = None
+    # Stable global IPv6 addresses the agent reports.
+    ipv6_addresses: list[str] = []
+    # What the zone's IPv6 VIP uses for this host (null without one, or when
+    # nothing fits): address6, else a reported address in the VIP's prefix.
+    ipv6_address: Optional[str] = None
     port: int
     hostname: Optional[str]
     os: Optional[str]
@@ -646,6 +680,13 @@ class AgentRead(BaseModel):
 class AgentUpdate(BaseModel):
     name: Optional[str] = None
     zone_id: Optional[int] = None
+    # "" clears the override.
+    address6: Optional[str] = None
+
+    @field_validator("address6")
+    @classmethod
+    def _check_address6(cls, v: Optional[str]) -> Optional[str]:
+        return validate_ipv6_address(v) or ""
 
     @field_validator("name")
     @classmethod
@@ -672,6 +713,7 @@ class LbBackendLive(BaseModel):
     outstanding: Optional[float] = None
     drop_rate: Optional[float] = None
     # ipvs mode only
+    state6: Optional[str] = None
     conns: Optional[float] = None
     active_conns: Optional[float] = None
     inactive_conns: Optional[float] = None
@@ -681,6 +723,8 @@ class LbBackendRead(BaseModel):
     server_id: int
     server_name: str
     address: str
+    # IPVS mode with an IPv6 VIP: the server's address behind that VIP.
+    address6: Optional[str] = None
     port: int
     enabled: bool
     weight: int
@@ -712,6 +756,7 @@ class LoadBalancerRead(BaseModel):
     mode: LbMode = LbMode.dnsdist
     ipvs_algo: IpvsAlgo = IpvsAlgo.wlc
     vip: Optional[str] = None
+    vip6: Optional[str] = None
     status: SyncStatus
     in_sync: bool
     last_synced: Optional[datetime]

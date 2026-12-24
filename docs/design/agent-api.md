@@ -81,7 +81,8 @@ returns 202 immediately and the status reflects progress.
  "docker":true,"systemd":true,"package_manager":"apt",
  "listen":"0.0.0.0:8443","cert_not_after":"2027-10-23T10:00:00Z",
  "roles":["adguard","dnsdist"],
- "desired_hashes":{"adguard":"<hex>","dnsdist":"<hex>","keepalived":null}}
+ "desired_hashes":{"adguard":"<hex>","dnsdist":"<hex>","keepalived":null},
+ "ipv6_addresses":[{"address":"fd00::11","prefix_len":64,"interface":"eth0"}]}
 ```
 `roles` lists roles that have a desired spec with `enabled: true`.
 
@@ -318,12 +319,13 @@ validated.
 
 ```
 AgentCA        id, ca_cert_pem, ca_key_enc, client_cert_pem, client_key_enc, created_at
-Agent          id, name, url, zone_id, address, port, hostname, os, arch, version,
+Agent          id, name, url, zone_id, address, address6 (§10), port, hostname, os, arch, version,
                cert_pem, cert_not_after, status (SyncStatus), last_seen, last_error,
                info (json), health (json), created_at
 Server         + agent_id, dns_port (53), expose_web_ui (false), agent_state (json AdGuardStatus),
                lb_state (json: {"up": n, "down": n, "drained": n, "qps": x, "balancers": [{"id","name","state","qps","drained"}]})
-Zone           + vip (CIDR or null), vrrp_router_id (int, default = 50 + zone id), vrrp_auth_enc
+Zone           + vip (CIDR or null), vrrp_router_id (int, default = 50 + zone id), vrrp_auth_enc,
+                 vip6 (CIDR or null), vrrp_router_id6 (int, default = vrrp_router_id)  (§10)
 LoadBalancer   id, name, zone_id, agent_id, enabled, install_method, image,
                listen_addresses (json), policy, ecs, cache_enabled, cache_max_entries,
                hc_name, hc_interval_s, hc_max_failures, hc_rise, hc_mode, acl (json),
@@ -392,7 +394,7 @@ LoadBalancerCreate = {name, zone_id, agent_id, enabled?, install_method?, image?
    policy?, ecs?, cache_enabled?, cache_max_entries?, hc_*?, acl?, vrrp_priority?, vip_interface?}
 LoadBalancerUpdate = every field optional.
 
-ZoneRead/Create/Update  + vip, vrrp_router_id   (plus ZoneRead.load_balancer_count)
+ZoneRead/Create/Update  + vip, vrrp_router_id, vip6, vrrp_router_id6   (plus ZoneRead.load_balancer_count)
 ServerRead              + agent_id, dns_port, expose_web_ui, agent_state, lb_state
 ServerCreate/Update     + dns_port, expose_web_ui (agent_id is set by enrollment, read-only)
 
@@ -716,3 +718,89 @@ restarts the container. Bridge mode keeps the previous behaviour. The label
 hash changes with the field, so existing containers are recreated once; the
 volumes carry the configuration over. The control plane always sends
 `"network": "host"`; a per-server switch is not exposed in this version.
+
+
+## 10. Addendum: dual-stack zones (IPv6 VIP)
+
+A zone may carry an IPv6 VIP (`Zone.vip6`, CIDR) **alongside** its IPv4 one;
+a zone with only an IPv6 VIP is refused (400), and `vip` is now IPv4-only on
+write (`vip6` IPv6-only, not link-local). `Zone.vrrp_router_id6` defaults to
+`vrrp_router_id`: VRRP router ids are per address family, so the same number
+is free for IPv6.
+
+### 10.1 Which IPv6 address a host uses
+
+`Agent.address6` (set on the Hosts page) wins; else the agent's own address
+when it enrolled over IPv6; else the lowest address the agent reports in
+`/v1/info` → `ipv6_addresses` that lies inside the VIP's prefix and is not the
+VIP. Nothing outside the prefix is guessed at. The agent reports global and
+unique-local addresses from `/proc/net/if_inet6`, leaving out loopback,
+temporary (privacy), deprecated, tentative and DAD-failed ones:
+
+```json
+"ipv6_addresses":[{"address":"fd00::11","prefix_len":64,"interface":"eth0"}]
+```
+
+A balancer whose host has no usable address still gets its IPv4 instance; the
+`v6` block is left out and the balancer is put in error with a message naming
+the VIP and pointing at the Hosts page. Its peers leave it out of their IPv6
+`unicast_peer` list until it has one. Editing `Agent.address6` triggers a
+hosts/balancers reconcile.
+
+### 10.2 keepalived spec, `v6` block
+
+```json
+{"enabled":true,"vip":"10.0.0.53/24", "...":"as before",
+ "v6":{"vip":"fd00::53/64","router_id":53,"peers":["fd00::12"],"src_ip":"fd00::11",
+       "check_dns":"[::1]:53"},
+ "ipvs":{"vip":"10.0.0.53","vip6":"fd00::53", "...":"as before",
+         "backends":[{"name":"dns-a-1","address":"10.0.0.11","address6":"fd00::11","port":53,"weight":1}]}}
+```
+
+Rendered as a **second** `vrrp_instance adguard_admin6_<router_id>` with
+`version 3` (VRRPv3: no `authentication` block), its own `unicast_src_ip` /
+`unicast_peer`, and its own track script `chk_dns6` probing `check_dns`
+(`[::1]:53` in dnsdist mode, empty in ipvs mode, as for IPv4). There is
+deliberately **no `vrrp_sync_group`**: a host whose resolver stops answering
+over IPv6 gives up the IPv6 VIP and keeps the IPv4 one. `v6` absent keeps the
+spec, and its hash, exactly as before.
+
+With `ipvs.vip6`, every `virtual_server` is repeated for the IPv6 VIP with
+each backend's `address6`; a backend without one is behind the IPv4 VIP only
+(direct routing cannot cross families). Its MISC_CHECK probes
+`[address6]:port`. `lvs_sync_daemon` keeps following the IPv4 instance and
+`net.ipv4.vs.backup_only` covers both families (IPVS sysctls live under
+`net.ipv4.vs` for IPv6 services too). If the two VIPs ever have different
+owners, the IPv6 owner is in backup-daemon mode and answers IPv6 queries with
+its own resolver instead of balancing them: degraded, never looping. Both
+instances share the balancer's priority, so they normally converge on the
+same host.
+
+dnsdist mode: when the zone has an IPv6 VIP and none of the balancer's
+listen addresses is IPv6, the control plane appends `[::]:53` to the dnsdist
+spec's `listen` (the stored setting is unchanged).
+
+### 10.3 Status
+
+keepalived status gains `vip6_owner` (only when a `v6` block is applied);
+`ipvs` gains `present6` / `services6`, and each backend `address6` and
+`state6` (`up`/`down`, null without an IPv6 address). Counters are summed
+over both families. Drains set the weight on both families' services.
+
+`ipvs_backend` spec gains `vip6` (sent only when set, so existing hashes do
+not move): added as `ip -6 addr add <vip6>/128 dev lo nodad`. No sysctl is
+needed for IPv6: Linux answers a neighbour solicitation only for addresses on
+the interface it arrived on. The role records the VIPs it added in its
+sysctl.d file (`# loopback vips: ...`) and removes any that drop out of the
+spec. Status gains `vip6_present`.
+
+### 10.4 Control plane
+
+- `ZoneRead/Create/Update` + `vip6`, `vrrp_router_id6`.
+- `AgentRead` + `address6`, `ipv6_addresses` (reported), `ipv6_address`
+  (what the zone's IPv6 VIP uses for this host, or null); `AgentUpdate` +
+  `address6` (`""` clears).
+- `LoadBalancerRead` + `vip6`; backends + `address6`, `live.state6`.
+- Metrics: `balancer_vip6_owner`. Needs-attention: no balancer holds the
+  IPv6 VIP (once some balancer runs the IPv6 instance), IPv6 VIP owner with
+  no IPv6 virtual server, backend down on IPv6 only.

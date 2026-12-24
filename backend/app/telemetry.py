@@ -42,7 +42,7 @@ KIND_BALANCER = "load_balancer"
 AVERAGED = (
     "online", "in_sync", "qps", "bps", "avg_ms", "queries_24h", "blocked_24h",
     "load1", "load5", "load15", "mem_used", "disk_used", "services_down", "cert_days",
-    "vip_owner", "director", "backends_up", "backends_total", "cache_hit",
+    "vip_owner", "vip6_owner", "director", "backends_up", "backends_total", "cache_hit",
 )
 
 
@@ -194,6 +194,8 @@ def balancer_values(lb: LoadBalancer, *, prev: MetricSample | None, at: datetime
     ks = lb.keepalived_state if isinstance(lb.keepalived_state, dict) else {}
     if ks:
         v["vip_owner"] = 1 if ks.get("vip_owner") else 0
+        if "vip6_owner" in ks:
+            v["vip6_owner"] = 1 if ks.get("vip6_owner") else 0
     if lb.mode == LbMode.ipvs:
         ipvs = ks.get("ipvs") if isinstance(ks.get("ipvs"), dict) else {}
         backends = [b for b in (ipvs.get("backends") or []) if isinstance(b, dict)]
@@ -555,10 +557,14 @@ def attention(session: Session, *, last_sync: datetime | None) -> list[dict]:
             backends = ipvs.get("backends") or []
             if ipvs and ipvs.get("present") is False and ks.get("vip_owner"):
                 add("critical", "load_balancer", lb.id, lb.name, "VIP owner has no IPVS virtual server programmed", "/load-balancers")
+            if ipvs and ipvs.get("present6") is False and ks.get("vip6_owner"):
+                add("critical", "load_balancer", lb.id, lb.name, "IPv6 VIP owner has no IPVS virtual server programmed", "/load-balancers")
         else:
             st = lb.state if isinstance(lb.state, dict) else {}
             backends = st.get("backends") or []
         down = [b.get("name") for b in backends if isinstance(b, dict) and b.get("state") == "down" and not b.get("drained")]
+        down += [f"{b.get('name')} (IPv6)" for b in backends
+                 if isinstance(b, dict) and b.get("state") != "down" and b.get("state6") == "down" and not b.get("drained")]
         if down:
             add("warning", "load_balancer", lb.id, lb.name,
                 f"{len(down)} backend{'s' if len(down) != 1 else ''} down: " + ", ".join(str(n) for n in down), "/load-balancers")
@@ -569,6 +575,11 @@ def attention(session: Session, *, last_sync: datetime | None) -> list[dict]:
         states = [lb.keepalived_state for lb in group if isinstance(lb.keepalived_state, dict)]
         if states and not any(ks.get("vip_owner") for ks in states):
             add("critical", "zone", zone.id, zone.name, f"no balancer holds the VIP {zone.vip}", "/load-balancers")
+        # Only once some balancer runs the IPv6 instance (vip6_owner is
+        # reported): before that the balancer's own error says why.
+        states6 = [ks for ks in states if "vip6_owner" in ks]
+        if zone.vip6 and states6 and not any(ks.get("vip6_owner") for ks in states6):
+            add("critical", "zone", zone.id, zone.name, f"no balancer holds the IPv6 VIP {zone.vip6}", "/load-balancers")
     if last_sync is not None and at - naive(last_sync) > timedelta(seconds=settings.sync_interval_seconds * 3):
         add("warning", "fleet", None, "reconcile loop", "the last reconcile pass is older than three intervals", "/")
     order = {"critical": 0, "warning": 1, "info": 2}
@@ -675,6 +686,7 @@ def prometheus(session: Session, *, last_sync: datetime | None) -> str:
     x.metric(p + "balancer_up", "1 when the balancer host answered its last reconcile")
     x.metric(p + "balancer_in_sync", "1 when the balancer matches its desired configuration")
     x.metric(p + "balancer_vip_owner", "1 when this balancer currently holds the zone VIP")
+    x.metric(p + "balancer_vip6_owner", "1 when this balancer currently holds the zone's IPv6 VIP")
     x.metric(p + "balancer_director", "1 when this balancer schedules queries (ipvs: the owner; dnsdist: always)")
     x.metric(p + "balancer_backends_up", "backends the balancer considers up and not drained")
     x.metric(p + "balancer_backends_total", "backends the balancer knows")
@@ -691,6 +703,7 @@ def prometheus(session: Session, *, last_sync: datetime | None) -> str:
         if row:
             v = row.values
             x.sample(p + "balancer_vip_owner", labels, v.get("vip_owner"))
+            x.sample(p + "balancer_vip6_owner", labels, v.get("vip6_owner"))
             x.sample(p + "balancer_director", labels, v.get("director", 1 if lb.mode == LbMode.dnsdist else None))
             x.sample(p + "balancer_backends_up", labels, v.get("backends_up"))
             x.sample(p + "balancer_backends_total", labels, v.get("backends_total"))

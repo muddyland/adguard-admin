@@ -2,6 +2,11 @@
 // server: the zone VIP on loopback and ARP answers suppressed for it, so the
 // director can hand it packets addressed to the VIP while only the director
 // answers ARP for that address.
+//
+// An IPv6 VIP goes on loopback too, as a /128 without duplicate address
+// detection. It needs no sysctl: Linux answers a neighbour solicitation only
+// for addresses on the interface it arrived on, so a VIP on lo is never
+// announced on the LAN.
 package ipvsbackend
 
 import (
@@ -43,6 +48,7 @@ func wanted(enabled bool) map[string]string {
 type Spec struct {
 	Enabled bool   `json:"enabled"`
 	VIP     string `json:"vip"`
+	VIP6    string `json:"vip6,omitempty"`
 }
 
 // Role implements roles.Role.
@@ -64,6 +70,7 @@ func (r *Role) Decode(raw []byte) (any, error) {
 	var in struct {
 		Enabled *bool  `json:"enabled"`
 		VIP     string `json:"vip"`
+		VIP6    string `json:"vip6"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&in); err != nil {
 		return nil, fmt.Errorf("invalid ipvs_backend spec: %w", err)
@@ -83,18 +90,55 @@ func (r *Role) Decode(raw []byte) (any, error) {
 		return nil, errors.New("vip must be a unicast address")
 	}
 	s.VIP = ip.String()
+	if in.VIP6 != "" {
+		ip6 := net.ParseIP(in.VIP6)
+		if ip6 == nil || ip6.To4() != nil {
+			return nil, fmt.Errorf("vip6 %q must be an IPv6 address without prefix", in.VIP6)
+		}
+		if ip6.IsUnspecified() || ip6.IsLoopback() || ip6.IsMulticast() || ip6.IsLinkLocalUnicast() {
+			return nil, errors.New("vip6 must be a global or unique-local unicast address")
+		}
+		s.VIP6 = ip6.String()
+	}
 	return s, nil
 }
 
-func (s *Spec) cidr() string {
-	if strings.Contains(s.VIP, ":") {
-		return s.VIP + "/128"
+func cidrOf(vip string) string {
+	if strings.Contains(vip, ":") {
+		return vip + "/128"
 	}
-	return s.VIP + "/32"
+	return vip + "/32"
 }
 
-// vipOnLoopback asks `ip` whether the address is already assigned to lo.
+func (s *Spec) cidr() string { return cidrOf(s.VIP) }
+
+// vips lists the loopback addresses this spec is about.
+func (s *Spec) vips() []string {
+	out := []string{}
+	for _, v := range []string{s.VIP, s.VIP6} {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// addArgs is the `ip addr add` for one VIP. nodad: the address is ours by
+// design on every backend, and DAD would only hold it tentative for a while.
+func addArgs(vip string) []string {
+	if strings.Contains(vip, ":") {
+		return []string{"-6", "addr", "add", cidrOf(vip), "dev", "lo", "nodad"}
+	}
+	return []string{"addr", "add", cidrOf(vip), "dev", "lo"}
+}
+
+// vipOnLoopback asks `ip` whether the spec's IPv4 VIP is assigned to lo.
 func (r *Role) vipOnLoopback(ctx context.Context, s *Spec) (bool, error) {
+	return r.onLoopback(ctx, s.VIP)
+}
+
+// onLoopback asks `ip` whether vip is assigned to lo.
+func (r *Role) onLoopback(ctx context.Context, vip string) (bool, error) {
 	out, _, err := r.Host.R.Run(ctx, "ip", "-o", "addr", "show", "dev", "lo")
 	if err != nil {
 		return false, err
@@ -103,7 +147,7 @@ func (r *Role) vipOnLoopback(ctx context.Context, s *Spec) (bool, error) {
 		fields := strings.Fields(line)
 		for i, f := range fields {
 			if (f == "inet" || f == "inet6") && i+1 < len(fields) {
-				if ip, _, err := net.ParseCIDR(fields[i+1]); err == nil && ip.String() == s.VIP {
+				if ip, _, err := net.ParseCIDR(fields[i+1]); err == nil && ip.String() == vip {
 					return true, nil
 				}
 			}
@@ -124,9 +168,10 @@ func sysctlArgs(values map[string]string) []string {
 func (r *Role) Converge(ctx context.Context, spec any, _ string, report roles.Reporter) (roles.Outcome, error) {
 	s := spec.(*Spec)
 	if !s.Enabled {
-		if s.VIP != "" {
-			if present, err := r.vipOnLoopback(ctx, s); err == nil && present {
-				_, _, _ = r.Host.R.Run(ctx, "ip", "addr", "del", s.cidr(), "dev", "lo")
+		r.dropStale(ctx, nil)
+		for _, vip := range s.vips() {
+			if present, err := r.onLoopback(ctx, vip); err == nil && present {
+				_, _, _ = r.Host.R.Run(ctx, "ip", "addr", "del", cidrOf(vip), "dev", "lo")
 			}
 		}
 		if err := os.Remove(r.SysctlPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -135,18 +180,22 @@ func (r *Role) Converge(ctx context.Context, spec any, _ string, report roles.Re
 		_, _, _ = r.Host.R.Run(ctx, "sysctl", sysctlArgs(wanted(false))...)
 		return roles.Outcome{Enabled: false}, nil
 	}
-	present, err := r.vipOnLoopback(ctx, s)
-	if err != nil {
-		return roles.Outcome{}, err
-	}
-	if !present {
-		report("installing", "adding "+s.cidr()+" to lo")
-		if _, _, err := r.Host.R.Run(ctx, "ip", "addr", "add", s.cidr(), "dev", "lo"); err != nil {
+	r.dropStale(ctx, s.vips())
+	for _, vip := range s.vips() {
+		present, err := r.onLoopback(ctx, vip)
+		if err != nil {
 			return roles.Outcome{}, err
+		}
+		if !present {
+			report("installing", "adding "+cidrOf(vip)+" to lo")
+			if _, _, err := r.Host.R.Run(ctx, "ip", addArgs(vip)...); err != nil {
+				return roles.Outcome{}, err
+			}
 		}
 	}
 	var b strings.Builder
 	b.WriteString("# generated by adguard-admin-agent: IPVS direct-routing backend\n")
+	fmt.Fprintf(&b, "%s%s\n", vipsMarker, strings.Join(s.vips(), " "))
 	for _, k := range sysctls {
 		fmt.Fprintf(&b, "%s = %s\n", k, wanted(true)[k])
 	}
@@ -157,6 +206,41 @@ func (r *Role) Converge(ctx context.Context, spec any, _ string, report roles.Re
 		return roles.Outcome{}, err
 	}
 	return roles.Outcome{Enabled: true}, nil
+}
+
+// vipsMarker records, in the sysctl file this role owns, which loopback VIPs
+// it added, so a VIP removed from the zone (or changed) is taken off lo
+// rather than left behind.
+const vipsMarker = "# loopback vips: "
+
+func (r *Role) appliedVIPs() []string {
+	raw, err := os.ReadFile(r.SysctlPath)
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, vipsMarker); ok {
+			return strings.Fields(rest)
+		}
+	}
+	return nil
+}
+
+// dropStale removes previously added VIPs that are no longer wanted.
+func (r *Role) dropStale(ctx context.Context, want []string) {
+	keep := map[string]bool{}
+	for _, v := range want {
+		keep[v] = true
+	}
+	for _, old := range r.appliedVIPs() {
+		ip := net.ParseIP(old)
+		if ip == nil || keep[ip.String()] {
+			continue
+		}
+		if present, err := r.onLoopback(ctx, ip.String()); err == nil && present {
+			_, _, _ = r.Host.R.Run(ctx, "ip", "addr", "del", cidrOf(ip.String()), "dev", "lo")
+		}
+	}
 }
 
 // sysctlsOK reads the live values straight from /proc.
@@ -187,6 +271,12 @@ func (r *Role) Status(ctx context.Context, spec any, c roles.Common) (any, error
 		present, err := r.vipOnLoopback(ctx, s)
 		if err == nil {
 			out["vip_present"] = present
+		}
+	}
+	if s.VIP6 != "" {
+		out["vip6_present"] = false
+		if present, err := r.onLoopback(ctx, s.VIP6); err == nil {
+			out["vip6_present"] = present
 		}
 	}
 	out["sysctls_ok"] = r.sysctlsOK(s.Enabled)

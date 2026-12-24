@@ -135,20 +135,41 @@ def validate_cidr(value: str, *, field: str = "cidr") -> str:
     return str(net)
 
 
-def validate_vip(value: str | None, *, field: str = "vip") -> str | None:
-    """A virtual IP with its prefix, e.g. 10.0.0.53/24. Empty clears it."""
+def validate_vip(value: str | None, *, field: str = "vip", version: int | None = None) -> str | None:
+    """A virtual IP with its prefix, e.g. 10.0.0.53/24. Empty clears it.
+
+    `version` pins the family: the zone's `vip` is IPv4 and `vip6` IPv6.
+    """
     if value is None or not value.strip():
         return None
     value = value.strip()
+    example = "fd00::53/64" if version == 6 else "10.0.0.53/24"
     if "/" not in value:
-        raise ValidationError(f"{field} must include a prefix length, e.g. 10.0.0.53/24")
+        raise ValidationError(f"{field} must include a prefix length, e.g. {example}")
     try:
         iface = ipaddress.ip_interface(value)
     except ValueError as exc:
         raise ValidationError(f"{field} must be an IP address with prefix (got {value!r})") from exc
+    if version is not None and iface.version != version:
+        raise ValidationError(f"{field} must be an IPv{version} address with prefix, e.g. {example}")
     if iface.ip.is_unspecified or iface.ip.is_loopback or iface.ip.is_multicast:
         raise ValidationError(f"{field} must be a unicast address")
+    if iface.version == 6 and iface.ip.is_link_local:
+        raise ValidationError(f"{field} must be a global or unique-local address, not link-local")
     return str(iface)
+
+
+def validate_ipv6_address(value: str | None, *, field: str = "address6") -> str | None:
+    """A host's own IPv6 address (no prefix). Empty clears it."""
+    if value is None or not value.strip():
+        return None
+    try:
+        ip = ipaddress.IPv6Address(value.strip())
+    except ValueError as exc:
+        raise ValidationError(f"{field} must be an IPv6 address (got {value.strip()!r})") from exc
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
+        raise ValidationError(f"{field} must be a global or unique-local unicast address")
+    return str(ip)
 
 
 def validate_router_id(value: int | None, *, field: str = "vrrp_router_id") -> int | None:

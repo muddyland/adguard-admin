@@ -48,12 +48,16 @@ var (
 	protocols = map[string]bool{"udp": true, "tcp": true}
 )
 
-// IPVSBackend is one real server.
+// IPVSBackend is one real server. Address6 is its IPv6 address, set when the
+// zone has an IPv6 VIP and the server has an address in that family; the same
+// server then sits behind both virtual services, with one name, one weight
+// and one drain.
 type IPVSBackend struct {
-	Name    string `json:"name"`
-	Address string `json:"address"`
-	Port    int    `json:"port"`
-	Weight  int    `json:"weight"`
+	Name     string `json:"name"`
+	Address  string `json:"address"`
+	Address6 string `json:"address6,omitempty"`
+	Port     int    `json:"port"`
+	Weight   int    `json:"weight"`
 }
 
 // IPVSCheck is the MISC_CHECK schedule.
@@ -67,11 +71,23 @@ type IPVSCheck struct {
 type IPVSSpec struct {
 	Enabled   bool          `json:"enabled"`
 	VIP       string        `json:"vip"`
+	VIP6      string        `json:"vip6,omitempty"`
 	Ports     []int         `json:"ports"`
 	Protocols []string      `json:"protocols"`
 	Algo      string        `json:"algo"`
 	Backends  []IPVSBackend `json:"backends"`
 	Check     IPVSCheck     `json:"check"`
+}
+
+// Spec6 is the zone's IPv6 VIP: a second VRRP instance (VRRPv3, which has no
+// authentication) with its own router id, unicast addresses and DNS check, so
+// each address family fails over on its own.
+type Spec6 struct {
+	VIP      string   `json:"vip"`
+	RouterID int      `json:"router_id"`
+	Peers    []string `json:"peers"`
+	SrcIP    string   `json:"src_ip"`
+	CheckDNS string   `json:"check_dns"`
 }
 
 // Spec is the desired state.
@@ -85,6 +101,7 @@ type Spec struct {
 	Peers     []string  `json:"peers"`
 	SrcIP     string    `json:"src_ip"`
 	CheckDNS  string    `json:"check_dns"`
+	V6        *Spec6    `json:"v6,omitempty"`
 	IPVS      *IPVSSpec `json:"ipvs,omitempty"`
 }
 
@@ -160,9 +177,17 @@ func (r *Role) Decode(raw []byte) (any, error) {
 		Peers     []string `json:"peers"`
 		SrcIP     string   `json:"src_ip"`
 		CheckDNS  *string  `json:"check_dns"`
-		IPVS      *struct {
+		V6        *struct {
+			VIP      string   `json:"vip"`
+			RouterID int      `json:"router_id"`
+			Peers    []string `json:"peers"`
+			SrcIP    string   `json:"src_ip"`
+			CheckDNS *string  `json:"check_dns"`
+		} `json:"v6"`
+		IPVS *struct {
 			Enabled   *bool         `json:"enabled"`
 			VIP       string        `json:"vip"`
+			VIP6      string        `json:"vip6"`
 			Ports     []int         `json:"ports"`
 			Protocols []string      `json:"protocols"`
 			Algo      string        `json:"algo"`
@@ -224,6 +249,47 @@ func (r *Role) Decode(raw []byte) (any, error) {
 		}
 		s.CheckDNS = *in.CheckDNS
 	}
+	var vip6IP net.IP
+	if in.V6 != nil {
+		v6 := &Spec6{CheckDNS: "[::1]:53"}
+		ip, _, err := net.ParseCIDR(in.V6.VIP)
+		if err != nil || ip.To4() != nil {
+			return nil, fmt.Errorf("v6.vip %q must be an IPv6 address with prefix, e.g. fd00::53/64", in.V6.VIP)
+		}
+		if ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+			return nil, errors.New("v6.vip must be a global or unique-local unicast address")
+		}
+		if vipIP.To4() == nil {
+			return nil, errors.New("v6 needs an IPv4 vip alongside it")
+		}
+		vip6IP = ip
+		v6.VIP = in.V6.VIP
+		if in.V6.RouterID < 1 || in.V6.RouterID > 255 {
+			return nil, errors.New("v6.router_id must be between 1 and 255")
+		}
+		v6.RouterID = in.V6.RouterID
+		for _, p := range in.V6.Peers {
+			pip := net.ParseIP(p)
+			if pip == nil || pip.To4() != nil {
+				return nil, fmt.Errorf("v6 peer %q is not an IPv6 address", p)
+			}
+			v6.Peers = append(v6.Peers, pip.String())
+		}
+		src := net.ParseIP(in.V6.SrcIP)
+		if src == nil || src.To4() != nil {
+			return nil, errors.New("v6.src_ip must be an IPv6 address")
+		}
+		v6.SrcIP = src.String()
+		if in.V6.CheckDNS != nil {
+			if *in.V6.CheckDNS != "" {
+				if _, _, err := net.SplitHostPort(*in.V6.CheckDNS); err != nil {
+					return nil, errors.New("v6.check_dns must be host:port or empty")
+				}
+			}
+			v6.CheckDNS = *in.V6.CheckDNS
+		}
+		s.V6 = v6
+	}
 	if in.IPVS == nil {
 		return s, nil
 	}
@@ -244,6 +310,13 @@ func (r *Role) Decode(raw []byte) (any, error) {
 		return nil, errors.New("ipvs.vip must be the address of the VRRP vip")
 	}
 	v.VIP = ip.String()
+	if in.IPVS.VIP6 != "" {
+		ip6 := net.ParseIP(in.IPVS.VIP6)
+		if ip6 == nil || vip6IP == nil || !ip6.Equal(vip6IP) {
+			return nil, errors.New("ipvs.vip6 must be the address of the v6 VRRP vip")
+		}
+		v.VIP6 = ip6.String()
+	}
 	if len(in.IPVS.Ports) > 0 {
 		v.Ports = nil
 		for _, p := range in.IPVS.Ports {
@@ -288,7 +361,15 @@ func (r *Role) Decode(raw []byte) (any, error) {
 		if b.Weight < 0 || b.Weight > 65535 {
 			return nil, fmt.Errorf("ipvs backend %q: weight must be 0..65535", b.Name)
 		}
-		v.Backends = append(v.Backends, IPVSBackend{Name: b.Name, Address: bip.String(), Port: b.Port, Weight: b.Weight})
+		addr6 := ""
+		if b.Address6 != "" {
+			bip6 := net.ParseIP(b.Address6)
+			if bip6 == nil || bip6.To4() != nil {
+				return nil, fmt.Errorf("ipvs backend %q: address6 %q must be an IPv6 literal", b.Name, b.Address6)
+			}
+			addr6 = bip6.String()
+		}
+		v.Backends = append(v.Backends, IPVSBackend{Name: b.Name, Address: bip.String(), Address6: addr6, Port: b.Port, Weight: b.Weight})
 	}
 	if in.IPVS.Check != nil {
 		c := *in.IPVS.Check
@@ -325,53 +406,121 @@ func Render(s *Spec, iface string) string {
 		fmt.Fprintf(&b, "  lvs_sync_daemon %s adguard_admin_%d id %d\n", iface, s.RouterID, s.RouterID)
 	}
 	b.WriteString("}\n")
-	if s.CheckDNS != "" {
-		fmt.Fprintf(&b, "vrrp_script chk_dns {\n  script \"%s probe-dns %s\"\n  interval 2\n  timeout 2\n  fall 2\n  rise 2\n  weight -60\n}\n", ProbeBinary, s.CheckDNS)
+	renderScript(&b, "chk_dns", s.CheckDNS)
+	if s.V6 != nil {
+		renderScript(&b, "chk_dns6", s.V6.CheckDNS)
 	}
-	fmt.Fprintf(&b, "vrrp_instance adguard_admin_%d {\n", s.RouterID)
-	b.WriteString("  state BACKUP\n")
-	fmt.Fprintf(&b, "  interface %s\n", iface)
-	fmt.Fprintf(&b, "  virtual_router_id %d\n", s.RouterID)
-	fmt.Fprintf(&b, "  priority %d\n", s.Priority)
-	b.WriteString("  advert_int 1\n")
-	fmt.Fprintf(&b, "  authentication {\n    auth_type PASS\n    auth_pass %s\n  }\n", s.AuthPass)
-	fmt.Fprintf(&b, "  unicast_src_ip %s\n", s.SrcIP)
-	if len(s.Peers) > 0 {
-		b.WriteString("  unicast_peer {\n")
-		for _, p := range s.Peers {
-			fmt.Fprintf(&b, "    %s\n", p)
-		}
-		b.WriteString("  }\n")
+	renderInstance(&b, instance{
+		name: fmt.Sprintf("adguard_admin_%d", s.RouterID), iface: iface, routerID: s.RouterID,
+		priority: s.Priority, authPass: s.AuthPass, src: s.SrcIP, peers: s.Peers, vip: s.VIP,
+		script: scriptName("chk_dns", s.CheckDNS),
+	})
+	if s.V6 != nil {
+		// A separate instance rather than a second address in the first: an
+		// instance carries one address family, and keeping them apart lets
+		// each VIP follow its own DNS check. No vrrp_sync_group on purpose:
+		// a host whose IPv6 resolver fails gives up only the IPv6 VIP.
+		renderInstance(&b, instance{
+			name: fmt.Sprintf("adguard_admin6_%d", s.V6.RouterID), iface: iface, routerID: s.V6.RouterID,
+			version: 3, priority: s.Priority, src: s.V6.SrcIP, peers: s.V6.Peers, vip: s.V6.VIP,
+			script: scriptName("chk_dns6", s.V6.CheckDNS),
+		})
 	}
-	fmt.Fprintf(&b, "  virtual_ipaddress {\n    %s\n  }\n", s.VIP)
-	if s.CheckDNS != "" {
-		b.WriteString("  track_script {\n    chk_dns\n  }\n")
-	}
-	b.WriteString("}\n")
 	if s.IPVSOn() {
 		renderIPVS(&b, s.IPVS)
 	}
 	return b.String()
 }
 
+func scriptName(name, target string) string {
+	if target == "" {
+		return ""
+	}
+	return name
+}
+
+func renderScript(b *strings.Builder, name, target string) {
+	if target == "" {
+		return
+	}
+	fmt.Fprintf(b, "vrrp_script %s {\n  script \"%s probe-dns %s\"\n  interval 2\n  timeout 2\n  fall 2\n  rise 2\n  weight -60\n}\n", name, ProbeBinary, target)
+}
+
+type instance struct {
+	name     string
+	iface    string
+	routerID int
+	version  int // 0 = keepalived's default (2)
+	priority int
+	authPass string // VRRPv2 only; VRRPv3 has no authentication
+	src      string
+	peers    []string
+	vip      string
+	script   string
+}
+
+func renderInstance(b *strings.Builder, in instance) {
+	fmt.Fprintf(b, "vrrp_instance %s {\n", in.name)
+	b.WriteString("  state BACKUP\n")
+	if in.version != 0 {
+		fmt.Fprintf(b, "  version %d\n", in.version)
+	}
+	fmt.Fprintf(b, "  interface %s\n", in.iface)
+	fmt.Fprintf(b, "  virtual_router_id %d\n", in.routerID)
+	fmt.Fprintf(b, "  priority %d\n", in.priority)
+	b.WriteString("  advert_int 1\n")
+	if in.authPass != "" {
+		fmt.Fprintf(b, "  authentication {\n    auth_type PASS\n    auth_pass %s\n  }\n", in.authPass)
+	}
+	fmt.Fprintf(b, "  unicast_src_ip %s\n", in.src)
+	if len(in.peers) > 0 {
+		b.WriteString("  unicast_peer {\n")
+		for _, p := range in.peers {
+			fmt.Fprintf(b, "    %s\n", p)
+		}
+		b.WriteString("  }\n")
+	}
+	fmt.Fprintf(b, "  virtual_ipaddress {\n    %s\n  }\n", in.vip)
+	if in.script != "" {
+		fmt.Fprintf(b, "  track_script {\n    %s\n  }\n", in.script)
+	}
+	b.WriteString("}\n")
+}
+
 // renderIPVS writes one virtual_server per port and protocol. Keywords follow
 // keepalived.conf(5) for 2.x: lvs_sched / lvs_method (lb_algo / lb_kind are
 // their older aliases). retry and delay_before_retry are checker keywords and
 // go inside MISC_CHECK, whose own retry default is 0.
+//
+// With an IPv6 VIP the same services are repeated for it, with each backend's
+// IPv6 address: direct routing cannot cross address families, so a backend
+// without one is simply not behind the IPv6 VIP. Each family's real servers
+// are health-checked over that family.
 func renderIPVS(b *strings.Builder, v *IPVSSpec) {
+	renderVirtualServers(b, v, v.VIP, func(be IPVSBackend) string { return be.Address })
+	if v.VIP6 != "" {
+		renderVirtualServers(b, v, v.VIP6, func(be IPVSBackend) string { return be.Address6 })
+	}
+}
+
+func renderVirtualServers(b *strings.Builder, v *IPVSSpec, vip string, addrOf func(IPVSBackend) string) {
 	for _, port := range v.Ports {
 		for _, proto := range v.Protocols {
-			fmt.Fprintf(b, "virtual_server %s %d {\n", v.VIP, port)
+			fmt.Fprintf(b, "virtual_server %s %d {\n", vip, port)
 			fmt.Fprintf(b, "  delay_loop %d\n", v.Check.IntervalS)
 			fmt.Fprintf(b, "  lvs_sched %s\n", v.Algo)
 			b.WriteString("  lvs_method DR\n")
 			fmt.Fprintf(b, "  protocol %s\n", strings.ToUpper(proto))
 			for _, be := range v.Backends {
-				fmt.Fprintf(b, "  real_server %s %d {\n", be.Address, be.Port)
+				addr := addrOf(be)
+				if addr == "" {
+					continue
+				}
+				fmt.Fprintf(b, "  real_server %s %d {\n", addr, be.Port)
 				fmt.Fprintf(b, "    weight %d\n", be.Weight)
 				b.WriteString("    inhibit_on_failure\n")
 				b.WriteString("    MISC_CHECK {\n")
-				fmt.Fprintf(b, "      misc_path \"%s probe-dns %s\"\n", ProbeBinary, net.JoinHostPort(be.Address, strconv.Itoa(be.Port)))
+				fmt.Fprintf(b, "      misc_path \"%s probe-dns %s\"\n", ProbeBinary, net.JoinHostPort(addr, strconv.Itoa(be.Port)))
 				fmt.Fprintf(b, "      misc_timeout %d\n", v.Check.TimeoutS)
 				fmt.Fprintf(b, "      retry %d\n", v.Check.Retry)
 				b.WriteString("      delay_before_retry 1\n")
@@ -523,6 +672,9 @@ func (r *Role) Status(ctx context.Context, spec any, c roles.Common) (any, error
 		return out, nil
 	}
 	out["vip_owner"] = r.VIPOwner(s.VIP)
+	if s.V6 != nil {
+		out["vip6_owner"] = r.VIPOwner(s.V6.VIP)
+	}
 	iface := s.Interface
 	if iface == "" {
 		iface, _ = r.interfaceFor(s.SrcIP)
@@ -761,20 +913,33 @@ func (r *Role) ipvsStatus(ctx context.Context, v *IPVSSpec) map[string]any {
 		cps      float64
 		inPPS    float64
 	}
+	// One aggregate per backend and family, keyed by the canonical
+	// address:port so ipvsadm's spelling of an IPv6 address does not matter.
 	aggs := map[string]*agg{}
 	for _, be := range v.Backends {
-		aggs[net.JoinHostPort(be.Address, strconv.Itoa(be.Port))] = &agg{be: be, up: true, weight: be.Weight}
+		aggs[hostPort(be.Address, be.Port)] = &agg{be: be, up: true, weight: be.Weight}
+		if be.Address6 != "" && v.VIP6 != "" {
+			aggs[hostPort(be.Address6, be.Port)] = &agg{be: be, up: true, weight: be.Weight}
+		}
 	}
-	count := 0
+	vips := map[string]bool{v.VIP: true}
+	if v.VIP6 != "" {
+		vips[v.VIP6] = true
+	}
+	count, count6 := 0, 0
 	for _, key := range order {
 		svc := services[key]
-		host, _, err := net.SplitHostPort(svc.Addr)
-		if err != nil || host != v.VIP {
+		host := canonicalHost(svc.Addr)
+		if !vips[host] {
 			continue
 		}
-		count++
+		if host == v.VIP6 {
+			count6++
+		} else {
+			count++
+		}
 		for addr, d := range svc.Dests {
-			a, ok := aggs[addr]
+			a, ok := aggs[canonicalAddr(addr)]
 			if !ok {
 				continue
 			}
@@ -806,30 +971,81 @@ func (r *Role) ipvsStatus(ctx context.Context, v *IPVSSpec) map[string]any {
 		}
 		return x
 	}
+	stateOf := func(a *agg) string {
+		if a.seen > 0 && a.up {
+			return "up"
+		}
+		return "down"
+	}
 	backends := make([]any, 0, len(v.Backends))
 	for _, be := range v.Backends {
-		a := aggs[net.JoinHostPort(be.Address, strconv.Itoa(be.Port))]
-		state := "down"
-		if a.seen > 0 && a.up {
-			state = "up"
-		}
-		backends = append(backends, map[string]any{
+		a := aggs[hostPort(be.Address, be.Port)]
+		row := map[string]any{
 			"name": be.Name, "address": be.Address, "port": be.Port, "weight": a.weight,
-			"state": state, "drained": drained[be.Name],
-			"active_conns": a.active, "inactive_conns": a.inactive,
-			"conns": num(a.conns), "in_pkts": num(a.inPkts), "in_bytes": num(a.inBytes),
-			"cps": num(a.cps), "in_pps": num(a.inPPS),
-		})
+			"state": stateOf(a), "drained": drained[be.Name],
+		}
+		// Counters cover both families: the share bar answers "how much of
+		// the zone's traffic does this server take", whichever VIP it came in on.
+		total := *a
+		if v.VIP6 != "" {
+			row["address6"], row["state6"] = nil, nil
+			if be.Address6 != "" {
+				a6 := aggs[hostPort(be.Address6, be.Port)]
+				row["address6"], row["state6"] = be.Address6, stateOf(a6)
+				total.active += a6.active
+				total.inactive += a6.inactive
+				total.conns += a6.conns
+				total.inPkts += a6.inPkts
+				total.inBytes += a6.inBytes
+				total.cps += a6.cps
+				total.inPPS += a6.inPPS
+			}
+		}
+		row["active_conns"], row["inactive_conns"] = total.active, total.inactive
+		row["conns"], row["in_pkts"], row["in_bytes"] = num(total.conns), num(total.inPkts), num(total.inBytes)
+		row["cps"], row["in_pps"] = num(total.cps), num(total.inPPS)
+		backends = append(backends, row)
 	}
 	diag := r.diagnostics(ctx)
 	// A standby whose backup sync daemon runs with backup_only set schedules
 	// nothing: the kernel hands VIP packets to the local resolver. Its
 	// counters are then history from its last spell as owner.
 	standby := diag["sync_daemon"] == "backup" && diag["backup_only"] == true
-	return map[string]any{
+	out := map[string]any{
 		"present": count > 0, "services": count, "backends": backends, "director": !standby,
 		"message": message, "diagnostics": diag,
 	}
+	if v.VIP6 != "" {
+		out["present6"], out["services6"] = count6 > 0, count6
+	}
+	return out
+}
+
+func hostPort(addr string, port int) string { return net.JoinHostPort(addr, strconv.Itoa(port)) }
+
+// canonicalHost returns the address part of an ipvsadm "host:port" in Go's
+// canonical spelling ("" when it does not parse).
+func canonicalHost(hp string) string {
+	host, _, err := net.SplitHostPort(hp)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return host
+}
+
+// canonicalAddr normalises an ipvsadm "host:port" the same way.
+func canonicalAddr(hp string) string {
+	host, port, err := net.SplitHostPort(hp)
+	if err != nil {
+		return hp
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // --------------------------------------------------------------- drains ----
@@ -843,18 +1059,26 @@ func (r *Role) backend(v *IPVSSpec, name string) (IPVSBackend, bool) {
 	return IPVSBackend{}, false
 }
 
-// setWeight edits one backend's weight on every programmed service.
+// setWeight edits one backend's weight on every programmed service, both
+// address families: a drain takes the server out of rotation, not one family.
 func (r *Role) setWeight(ctx context.Context, v *IPVSSpec, be IPVSBackend, weight int) error {
-	for _, port := range v.Ports {
-		for _, proto := range v.Protocols {
-			flag := "-u"
-			if proto == "tcp" {
-				flag = "-t"
-			}
-			args := []string{"-e", flag, net.JoinHostPort(v.VIP, strconv.Itoa(port)),
-				"-r", net.JoinHostPort(be.Address, strconv.Itoa(be.Port)), "-g", "-w", strconv.Itoa(weight)}
-			if _, _, err := r.Host.R.Run(ctx, "ipvsadm", args...); err != nil {
-				return err
+	type pair struct{ vip, addr string }
+	pairs := []pair{{v.VIP, be.Address}}
+	if v.VIP6 != "" && be.Address6 != "" {
+		pairs = append(pairs, pair{v.VIP6, be.Address6})
+	}
+	for _, pr := range pairs {
+		for _, port := range v.Ports {
+			for _, proto := range v.Protocols {
+				flag := "-u"
+				if proto == "tcp" {
+					flag = "-t"
+				}
+				args := []string{"-e", flag, hostPort(pr.vip, port),
+					"-r", hostPort(pr.addr, be.Port), "-g", "-w", strconv.Itoa(weight)}
+				if _, _, err := r.Host.R.Run(ctx, "ipvsadm", args...); err != nil {
+					return err
+				}
 			}
 		}
 	}

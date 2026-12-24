@@ -33,6 +33,10 @@ over mutual TLS**.
   to fall over is visible before it does.
 - **Upgrades containers.** For an AdGuard container the agent pulls the image
   and recreates the container with the same volumes; see [Updates](updates.md).
+- **Reports its IPv6 addresses.** Stable global and unique-local ones, which
+  the control plane uses for a zone's IPv6 VIP. The Hosts page shows the one
+  in use under the host's address; **IPv6 address** in the row menu pins a
+  specific one. See [Load balancing](load-balancing.md#ipv6-dual-stack-zones).
 - **Keeps logs reachable.** The Hosts page can tail the agent, AdGuard, dnsdist
   and keepalived logs, and restart any of the three services.
 
