@@ -29,7 +29,7 @@ ARG PYTHON_BUILDER_IMAGE=python:3.14-slim
 ARG PYTHON_RUNTIME_IMAGE=python:3.14-slim
 
 # ---- Stage 1: build the Vue frontend ----
-FROM node:22-alpine AS frontend
+FROM node:24-alpine AS frontend
 ARG NPM_CONFIG_REGISTRY
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json* ./
